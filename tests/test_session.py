@@ -1,0 +1,200 @@
+import threading
+import time
+
+import pytest
+
+from seedkeeper_agent.card import WrongPin
+from seedkeeper_agent.constants import SECRET_TYPE_PASSWORD, ErrorCode
+from seedkeeper_agent.secret_format import PasswordSecret, encode_password_secret
+from seedkeeper_agent.session import STATE_LOCKED, STATE_NO_CARD, STATE_UNLOCKED, AgentError, Session
+from seedkeeper_agent.ui import ScriptedUserInterface
+
+
+def add(card, label, password="pw", login="bob", url="https://example.org"):
+    sid, _ = card.import_secret(SECRET_TYPE_PASSWORD, label,
+                                encode_password_secret(PasswordSecret(password, login, url)))
+    return sid
+
+
+def relock(session, card):
+    session.lock("test")
+    session.unlock_with_pin("1234")
+
+
+def test_states(card, config, ui, clock):
+    session = Session(card, config, ui, clock=clock, sleep=clock.sleep)
+    config.settings["prompt_pin_on_card_insert"] = False
+    card.remove()
+    session.poll()
+    assert session.state == STATE_NO_CARD
+    card.insert()
+    session.poll()
+    assert session.state == STATE_LOCKED
+    with pytest.raises(WrongPin) as exc:
+        session.unlock_with_pin("0000")
+    assert exc.value.tries_left == 4
+    session.unlock_with_pin("1234")
+    assert session.state == STATE_UNLOCKED
+
+    events = []
+    session.listeners.append(events.append)
+    card.remove()
+    session.poll()
+    assert session.state == STATE_NO_CARD
+    assert events == ["database-locked"]
+    with pytest.raises(AgentError):
+        session.find_logins("https://example.org/", None)
+
+
+def test_idle_timeout(unlocked, clock):
+    clock.now += 15 * 60 + 1
+    unlocked.poll()
+    assert unlocked.state == STATE_LOCKED
+
+
+def test_lock_when_browsers_closed(unlocked, clock):
+    unlocked.set_client_count(1)
+    unlocked.set_client_count(0)
+    clock.now += 5
+    unlocked.poll()
+    assert unlocked.unlocked
+    clock.now += 6
+    unlocked.poll()
+    assert not unlocked.unlocked
+
+
+def test_foreign_entries_are_not_indexed_until_scan(unlocked, card, ui):
+    sid = add(card, "Bob's login")  # created by Satochip-Utils, no sk: label
+    relock(unlocked, card)
+    assert unlocked.find_logins("https://example.org/", None) == []
+    assert unlocked.scan_unlabeled() == 1
+    assert [r["sid"] for r in unlocked.find_logins("https://example.org/", None)] == [sid]
+
+
+def test_label_and_url_mismatch_is_refused(unlocked, card):
+    sid = add(card, "sk:example.org|bob", url="https://evil.net")
+    relock(unlocked, card)
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert exc.value.code == ErrorCode.ACTION_CANCELLED_OR_DENIED
+
+
+def test_fingerprint_mismatch_is_refused(unlocked, card):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    card.tamper(sid, encode_password_secret(PasswordSecret("other", "bob", "https://example.org")))
+    with pytest.raises(AgentError):
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+
+
+def test_additional_urls_checked_after_export(unlocked, card):
+    sid = add(card, "sk:example.org|bob", url="https://example.org https://*.example.org")
+    relock(unlocked, card)
+    secret = unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert secret.password == "pw"
+
+
+def test_manual_only_needs_manual_request_and_warning(unlocked, card, ui):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    with pytest.raises(AgentError):
+        unlocked.get_credential(sid, "http://example.org/", None, manual=False, requester="t")
+    ui.confirmations.clear()
+    secret = unlocked.get_credential(sid, "http://example.org/", None, manual=True, requester="t")
+    assert secret.password == "pw"
+    assert ui.confirmations[-1][2] is True  # shown as a warning
+
+
+def test_approval_first_fill_remembered(unlocked, card, ui):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert len(ui.confirmations) == 1
+
+
+def test_approval_denied(unlocked, card, ui):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    ui.accept = False
+    with pytest.raises(AgentError):
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+
+
+def test_rate_limit(unlocked, card, clock):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    unlocked.config.settings["export_burst_limit"] = 3
+    start = clock.now
+    for _ in range(3):
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert clock.now - start >= 2  # at least 1 s between exports
+    with pytest.raises(AgentError):
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert unlocked.ui.notifications
+
+
+def test_card_session_reset_locks(unlocked, card):
+    sid = add(card, "sk:example.org|bob")
+    relock(unlocked, card)
+    card.logout()  # e.g. another program selected the applet
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert exc.value.code == ErrorCode.DATABASE_NOT_OPENED
+    assert unlocked.state == STATE_LOCKED
+
+
+class WaitingUI(ScriptedUserInterface):
+    """PIN prompt that stays open (like an unanswered window) until cancelled or answered."""
+
+    def __init__(self):
+        super().__init__()
+        self.answer = threading.Event()
+        self.closed = []
+
+    def ask_pin(self, requester, tries_left, error="", cancel=None):
+        self.pin_requests.append(requester)
+        while not self.answer.is_set():
+            if cancel is not None and cancel.is_set():
+                self.closed.append(requester)
+                return None
+            time.sleep(0.01)
+        return "1234"
+
+
+def wait_until(predicate, timeout=3):
+    end = time.time() + timeout
+    while not predicate() and time.time() < end:
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_reinsertion_prompts_again_when_previous_prompt_was_left_open(card, config, clock):
+    # Reported on a real card: after resume, a PIN prompt was left unanswered; removing and
+    # reinserting the card then never prompted again.
+    ui = WaitingUI()
+    session = Session(card, config, ui, clock=clock, sleep=clock.sleep)
+    session.poll()  # card present: first prompt
+    assert wait_until(lambda: len(ui.pin_requests) == 1)
+
+    card.remove()
+    session.poll()
+    assert wait_until(lambda: ui.closed == ["Card inserted"])  # stale prompt closed
+
+    card.insert()
+    session.poll()
+    assert wait_until(lambda: len(ui.pin_requests) == 2)  # fresh prompt
+    ui.answer.set()
+    assert wait_until(lambda: session.unlocked)
+
+
+def test_pin_typed_for_a_removed_card_is_not_used(card, config, clock):
+    ui = WaitingUI()
+    session = Session(card, config, ui, clock=clock, sleep=clock.sleep)
+    session.poll()
+    assert wait_until(lambda: len(ui.pin_requests) == 1)
+    card.remove()
+    session.poll()
+    ui.answer.set()
+    time.sleep(0.1)
+    assert not session.unlocked and card.pin_tries_left() == card.MAX_TRIES

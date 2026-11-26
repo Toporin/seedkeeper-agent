@@ -1,0 +1,173 @@
+"""User interaction for the agent: PIN entry and confirmations.
+
+The PIN is only ever typed into the agent's own UI, never into the browser.
+QtUserInterface (qt_ui.py) is the normal desktop UI. TerminalUserInterface is
+for development (`run --no-gui`); without a terminal it denies everything.
+"""
+
+import atexit
+import logging
+import os
+import select
+import threading
+from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+
+class UserInterface:
+    def ask_pin(self, requester: str, tries_left: Optional[int], error: str = "",
+                cancel: Optional[threading.Event] = None) -> Optional[str]:
+        """Return the PIN, or None if the user cancelled. The prompt must close and
+        return None soon after `cancel` is set (e.g. the card was removed)."""
+        raise NotImplementedError
+
+    def confirm(self, title: str, text: str, remember_option: bool = False,
+                warning: bool = False) -> Tuple[bool, bool]:
+        """Return (accepted, remember)."""
+        raise NotImplementedError
+
+    def ask_text(self, title: str, text: str, default: str = "") -> Optional[str]:
+        raise NotImplementedError
+
+    def notify(self, title: str, text: str) -> None:
+        logger.info("%s: %s", title, text)
+
+    def set_state(self, state: str, detail: str = "") -> None:
+        """state is one of 'no-card', 'locked', 'unlocked', 'error'."""
+
+
+class TerminalUserInterface(UserInterface):
+    def __init__(self):
+        self._lock = threading.Lock()
+        # A terminal is not seekable, so it cannot be opened in text mode "r+":
+        # read from the raw descriptor, write through a separate text handle.
+        self._saved_mode = None
+        try:
+            self._tty_fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+            self._tty = open("/dev/tty", "w")
+        except OSError:
+            self._tty_fd, self._tty = None, None
+            return
+        import termios
+        # A PIN prompt turns echo off. If the agent stops while one is open (Ctrl+C), the
+        # prompt's thread never restores it: put the terminal back as we found it on exit.
+        self._saved_mode = termios.tcgetattr(self._tty_fd)
+        atexit.register(self.restore_terminal)
+
+    def restore_terminal(self) -> None:
+        if self._saved_mode is None:
+            return
+        import termios
+        try:
+            termios.tcsetattr(self._tty_fd, termios.TCSANOW, self._saved_mode)
+        except (OSError, termios.error):
+            pass
+
+    def _read_line(self, prompt: str, hidden: bool = False,
+                   cancel: Optional[threading.Event] = None) -> Optional[str]:
+        """Prompt and read one line. Unlike getpass, it gives up when `cancel` is set."""
+        if self._tty is None:
+            return None
+        import termios
+        fd = self._tty_fd
+        self._tty.write("\n" + prompt)  # start on a fresh line: log output shares the terminal
+        self._tty.flush()
+        old = termios.tcgetattr(fd)
+        if hidden:
+            new = termios.tcgetattr(fd)
+            new[3] &= ~termios.ECHO
+            termios.tcsetattr(fd, termios.TCSAFLUSH, new)
+        data = b""
+        try:
+            while not data.endswith(b"\n"):
+                if cancel is not None and cancel.is_set():
+                    self._tty.write("(cancelled)")
+                    return None
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if ready:
+                    chunk = os.read(fd, 1024)  # canonical mode: returns when Enter is pressed
+                    if not chunk:
+                        return None
+                    data += chunk
+            return data.decode("utf-8", errors="replace").rstrip("\r\n")
+        finally:
+            if hidden:
+                termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+                self._tty.write("\n")
+            self._tty.flush()
+
+    def _input(self, prompt: str) -> Optional[str]:
+        return self._read_line(prompt)
+
+    def ask_pin(self, requester, tries_left, error="", cancel=None):
+        with self._lock:
+            if self._tty is None:
+                logger.warning("PIN requested by %s but no terminal is available", requester)
+                return None
+            if error:
+                self._tty.write(f"\n{error}")
+            tries = f" ({tries_left} tries left)" if tries_left is not None else ""
+            pin = self._read_line(f"[Seedkeeper] {requester} needs the card. PIN{tries}: ",
+                                  hidden=True, cancel=cancel)
+            return pin or None
+
+    def confirm(self, title, text, remember_option=False, warning=False):
+        with self._lock:
+            prefix = "WARNING - " if warning else ""
+            answer = self._input(f"[Seedkeeper] {prefix}{title}\n{text}\nAllow? "
+                                 f"[y/N{'/a(lways)' if remember_option else ''}] ")
+            if answer is None:
+                logger.warning("Confirmation '%s' denied: no terminal", title)
+                return False, False
+            answer = answer.strip().lower()
+            if remember_option and answer in ("a", "always"):
+                return True, True
+            return answer in ("y", "yes"), False
+
+    def ask_text(self, title, text, default=""):
+        with self._lock:
+            answer = self._input(f"[Seedkeeper] {title}\n{text} [{default}]: ")
+            if answer is None:
+                return None
+            return answer.strip() or default
+
+    def notify(self, title, text):
+        super().notify(title, text)
+        if self._tty is not None:
+            with self._lock:
+                self._tty.write(f"[Seedkeeper] {title}: {text}\n")
+                self._tty.flush()
+
+    def set_state(self, state, detail=""):
+        logger.info("state: %s %s", state, detail)
+
+
+class ScriptedUserInterface(UserInterface):
+    """Deterministic answers, for tests."""
+
+    def __init__(self, pin: Optional[str] = None, accept: bool = True, remember: bool = False):
+        self.pin = pin
+        self.accept = accept
+        self.remember = remember
+        self.pin_requests = []
+        self.confirmations = []
+        self.notifications = []
+        self.states = []
+
+    def ask_pin(self, requester, tries_left, error="", cancel=None):
+        self.pin_requests.append((requester, tries_left, error))
+        return self.pin
+
+    def confirm(self, title, text, remember_option=False, warning=False):
+        self.confirmations.append((title, text, warning))
+        return self.accept, (self.accept and self.remember and remember_option)
+
+    def ask_text(self, title, text, default=""):
+        return default if self.accept else None
+
+    def notify(self, title, text):
+        self.notifications.append((title, text))
+
+    def set_state(self, state, detail=""):
+        self.states.append(state)

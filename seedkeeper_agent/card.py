@@ -1,0 +1,369 @@
+"""Card access. The agent only talks to the card through CardBackend.
+
+PysatochipCard drives a real Seedkeeper (applet v0.2) through pysatochip, which
+handles PC/SC and the mandatory secure channel. MockCard is an in-memory card
+for tests and for developing the extension without hardware.
+"""
+
+import hashlib
+import json
+import logging
+import os
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .constants import EXPORT_ALLOWED
+
+logger = logging.getLogger(__name__)
+
+
+class CardError(Exception):
+    """Generic card failure."""
+
+
+class CardNotPresent(CardError):
+    pass
+
+
+class CardLocked(CardError):
+    """PIN required (e.g. another program selected the applet and reset the session)."""
+
+
+class WrongPin(CardError):
+    def __init__(self, tries_left: int):
+        super().__init__(f"Wrong PIN, {tries_left} tries left")
+        self.tries_left = tries_left
+
+
+class PinBlocked(CardError):
+    pass
+
+
+class CardFull(CardError):
+    pass
+
+
+@dataclass
+class SecretHeader:
+    sid: int
+    type: int
+    label: str
+    fingerprint: str  # 8 hex chars
+    export_rights: int
+
+
+class CardBackend:
+    """Interface. All methods may block; the caller serialises access."""
+
+    def is_present(self) -> bool:
+        raise NotImplementedError
+
+    def pin_tries_left(self) -> Optional[int]:
+        raise NotImplementedError
+
+    def verify_pin(self, pin: str) -> None:
+        raise NotImplementedError
+
+    def logout(self) -> None:
+        raise NotImplementedError
+
+    def card_id(self) -> str:
+        """SHA-256 of the card's authentikey, hex. Used as the 'database hash'."""
+        raise NotImplementedError
+
+    def list_headers(self) -> List[SecretHeader]:
+        raise NotImplementedError
+
+    def export_secret(self, sid: int) -> Tuple[bytes, str]:
+        """Plain export. Returns (secret bytes, fingerprint)."""
+        raise NotImplementedError
+
+    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
+        """Returns (sid, fingerprint)."""
+        raise NotImplementedError
+
+    def delete_secret(self, sid: int) -> bool:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+def fingerprint_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:8]
+
+
+class MockCard(CardBackend):
+    """In-memory Seedkeeper. If `path` is given, secrets persist in a JSON file
+    (plaintext: for development only)."""
+
+    MAX_TRIES = 5
+
+    def __init__(self, pin: str = "123456", path: Optional[Path] = None, present: bool = True):
+        self._pin = pin
+        self._path = Path(path) if path else None
+        self._present = present
+        self._unlocked = False
+        self._tries = self.MAX_TRIES
+        self._secrets: Dict[int, Tuple[SecretHeader, bytes]] = {}
+        self._next_sid = 1
+        self._authentikey = os.urandom(65)
+        self.export_count = 0
+        self._load()
+
+    # test helpers
+    def insert(self):
+        self._present = True
+
+    def remove(self):
+        self._present = False
+        self._unlocked = False
+
+    def tamper(self, sid: int, data: bytes) -> None:
+        header, _ = self._secrets[sid]
+        self._secrets[sid] = (header, data)
+
+    # persistence
+    def _load(self):
+        if not self._path or not self._path.exists():
+            return
+        state = json.loads(self._path.read_text())
+        self._authentikey = bytes.fromhex(state["authentikey"])
+        for item in state["secrets"]:
+            header = SecretHeader(item["sid"], item["type"], item["label"], item["fingerprint"],
+                                  item.get("export_rights", EXPORT_ALLOWED))
+            self._secrets[header.sid] = (header, bytes.fromhex(item["data"]))
+        self._next_sid = max(self._secrets, default=0) + 1
+
+    def _save(self):
+        if not self._path:
+            return
+        state = {
+            "authentikey": self._authentikey.hex(),
+            "secrets": [dict(sid=h.sid, type=h.type, label=h.label, fingerprint=h.fingerprint,
+                             export_rights=h.export_rights, data=d.hex())
+                        for h, d in self._secrets.values()],
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self._path)
+
+    def _require_unlocked(self):
+        if not self._present:
+            raise CardNotPresent("no card")
+        if not self._unlocked:
+            raise CardLocked("PIN required")
+
+    def is_present(self) -> bool:
+        return self._present
+
+    def pin_tries_left(self) -> Optional[int]:
+        return self._tries
+
+    def verify_pin(self, pin: str) -> None:
+        if not self._present:
+            raise CardNotPresent("no card")
+        if self._tries == 0:
+            raise PinBlocked("PIN blocked")
+        if pin != self._pin:
+            self._tries -= 1
+            if self._tries == 0:
+                raise PinBlocked("PIN blocked")
+            raise WrongPin(self._tries)
+        self._tries = self.MAX_TRIES
+        self._unlocked = True
+
+    def logout(self) -> None:
+        self._unlocked = False
+
+    def card_id(self) -> str:
+        self._require_unlocked()
+        return hashlib.sha256(self._authentikey).hexdigest()
+
+    def list_headers(self) -> List[SecretHeader]:
+        self._require_unlocked()
+        return [h for h, _ in self._secrets.values()]
+
+    def export_secret(self, sid: int) -> Tuple[bytes, str]:
+        self._require_unlocked()
+        if sid not in self._secrets:
+            raise CardError("secret not found")
+        header, data = self._secrets[sid]
+        self.export_count += 1
+        return data, fingerprint_of(data)
+
+    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
+        self._require_unlocked()
+        sid = self._next_sid
+        self._next_sid += 1
+        header = SecretHeader(sid, secret_type, label, fingerprint_of(data), EXPORT_ALLOWED)
+        self._secrets[sid] = (header, data)
+        self._save()
+        return sid, header.fingerprint
+
+    def delete_secret(self, sid: int) -> bool:
+        self._require_unlocked()
+        removed = self._secrets.pop(sid, None) is not None
+        self._save()
+        return removed
+
+
+class _ConnectorEvents:
+    """pysatochip 'client' callbacks. After insertion, pysatochip's monitor thread marks the
+    card present, selects the Seedkeeper applet and reads its status, then calls
+    request('update_status', True). Before that, commands fail (e.g. 0x6E00), and a card
+    without the Seedkeeper applet never gets there."""
+
+    def __init__(self, card: "PysatochipCard"):
+        self.card = card
+        self.cc = None  # set by CardConnector
+
+    def request(self, method, *args):
+        if method == "update_status":
+            self.card._ready = bool(args and args[0])
+        elif method == "show_error":
+            logger.warning("card: %s", args[0] if args else "")
+
+
+class PysatochipCard(CardBackend):
+    """Seedkeeper through pysatochip. pysatochip watches PC/SC for card insertion
+    and removal, selects the Seedkeeper applet and opens the secure channel lazily."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._cc = None
+        self._ready = False  # Seedkeeper applet selected after the last insertion
+        self._card_id: Optional[str] = None
+        self._connect()
+
+    def _connect(self) -> bool:
+        """Create the connector; retried on each presence check while PC/SC is unavailable."""
+        if self._cc is not None:
+            return True
+        try:
+            from pysatochip.CardConnector import CardConnector  # needs pyscard
+            self._cc = CardConnector(client=_ConnectorEvents(self), card_filter=["seedkeeper"])
+            return True
+        except Exception as exc:
+            logger.warning("PC/SC not available (is pcscd running?): %r", exc)
+            return False
+
+    def _errors(self):
+        from pysatochip import CardConnector as m
+        return m
+
+    def is_present(self) -> bool:
+        with self._lock:
+            if not self._connect():
+                return False
+            if not (self._cc.card_present and self._cc.cardservice is not None):
+                self._ready = False
+                return False
+            return self._ready
+
+    def pin_tries_left(self) -> Optional[int]:
+        with self._lock:
+            if not self.is_present():
+                return None
+            try:
+                _, _, _, status = self._cc.card_get_status()
+                return status.get("PIN0_remaining_tries")
+            except Exception as exc:  # status is informative only
+                logger.debug("card_get_status failed: %r", exc)
+                return None
+
+    def verify_pin(self, pin: str) -> None:
+        m = self._errors()
+        with self._lock:
+            if not self.is_present():
+                raise CardNotPresent("no card")
+            try:
+                self._cc.card_verify_PIN_simple(pin)
+            except m.WrongPinError as exc:
+                raise WrongPin(getattr(exc, "pin_left", -1)) from exc
+            except m.PinBlockedError as exc:
+                raise PinBlocked(str(exc)) from exc
+            except m.CardNotPresentError as exc:
+                raise CardNotPresent(str(exc)) from exc
+            except m.CardSetupNotDoneError as exc:
+                raise CardError("Card setup not done: initialise it with Satochip-Utils") from exc
+            finally:
+                # pysatochip caches the PIN to replay it; the agent re-prompts instead.
+                self._cc.set_pin(0, None)
+            self._card_id = None
+
+    def logout(self) -> None:
+        with self._lock:
+            self._card_id = None
+            if self.is_present():
+                try:
+                    self._cc.card_logout_all()
+                except Exception as exc:
+                    logger.debug("logout failed: %r", exc)
+            if self._cc is not None:
+                self._cc.set_pin(0, None)
+
+    def _call(self, fn, *args):
+        """Run a card command, mapping 'PIN required' (0x9C06) to CardLocked."""
+        m = self._errors()
+        if not self.is_present():
+            raise CardNotPresent("no card")
+        try:
+            return fn(*args)
+        except m.CardNotPresentError as exc:
+            raise CardNotPresent(str(exc)) from exc
+        except m.PinRequiredError as exc:
+            # 0x9C06 with no cached PIN: the card session was reset, e.g. by
+            # another program selecting the applet.
+            raise CardLocked("PIN required") from exc
+        except m.UnexpectedSW12Error as exc:
+            if "0x9c06" in str(exc).lower():
+                raise CardLocked("PIN required") from exc
+            if "0x9c01" in str(exc).lower():
+                raise CardFull("Not enough memory on the card") from exc
+            raise CardError(str(exc)) from exc
+        except m.SeedKeeperError as exc:
+            raise CardError(str(exc)) from exc
+
+    def card_id(self) -> str:
+        with self._lock:
+            if self._card_id is None:
+                authentikey = self._call(self._cc.card_export_authentikey)
+                raw = authentikey.get_public_key_bytes(compressed=False)
+                self._card_id = hashlib.sha256(raw).hexdigest()
+            return self._card_id
+
+    def list_headers(self) -> List[SecretHeader]:
+        with self._lock:
+            headers = self._call(self._cc.seedkeeper_list_secret_headers)
+        return [SecretHeader(h["id"], h["type"], h.get("label", ""), h.get("fingerprint", ""),
+                             h.get("export_rights", 0)) for h in headers]
+
+    def export_secret(self, sid: int) -> Tuple[bytes, str]:
+        with self._lock:
+            # pysatochip verifies the authentikey signature and the fingerprint
+            result = self._call(self._cc.seedkeeper_export_secret, sid)
+        return bytes(result["secret_list"]), result["fingerprint"]
+
+    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
+        with self._lock:
+            header = self._cc.make_header(secret_type, EXPORT_ALLOWED, label)
+            return self._call(self._cc.seedkeeper_import_secret,
+                              {"header": header, "secret_list": list(data)})
+
+    def delete_secret(self, sid: int) -> bool:
+        with self._lock:
+            _, _, _, result = self._call(self._cc.seedkeeper_reset_secret, sid)
+        return bool(result.get("is_reset"))
+
+    def close(self) -> None:
+        if self._cc is None:
+            return
+        try:
+            self._cc.cardmonitor.deleteObserver(self._cc.cardobserver)
+        except Exception:
+            pass
