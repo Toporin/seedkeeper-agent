@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -17,26 +18,47 @@ from conftest import FakeExtension
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Unix socket tests")
 
 
+class ServerThread:
+    """An agent server on its own event loop, which tests can stop and start again."""
+
+    def __init__(self, session, address):
+        self.session, self.address = session, address
+        self.server = self.loop = self.thread = None
+
+    def start(self):
+        self.server = AgentServer(self.session, self.address)
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def serve():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(self.server.start())
+            ready.set()
+            self.loop.run_forever()
+            self.loop.run_until_complete(self.server.stop())
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+        assert ready.wait(5)
+        return self
+
+    def stop(self):
+        if self.thread is not None:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(5)
+            self.thread = None
+
+
 @pytest.fixture
-def running_server(unlocked, tmp_path):
-    address = str(tmp_path / "run" / "agent.sock")
-    server = AgentServer(unlocked, address)
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
+def server_thread(unlocked, tmp_path):
+    st = ServerThread(unlocked, str(tmp_path / "run" / "agent.sock")).start()
+    yield st
+    st.stop()
 
-    def serve():
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(server.start())
-        ready.set()
-        loop.run_forever()
-        loop.run_until_complete(server.stop())
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    assert ready.wait(5)
-    yield server, address
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(5)
+@pytest.fixture
+def running_server(server_thread):
+    return server_thread.server, server_thread.address
 
 
 class ShimProcess:
@@ -54,7 +76,9 @@ class ShimProcess:
         self.proc.stdin.flush()
         return self.read()
 
-    def read(self):
+    def read(self, timeout=10):
+        if not select.select([self.proc.stdout], [], [], timeout)[0]:
+            raise TimeoutError("no message from the shim")
         (length,) = struct.unpack("=I", self.proc.stdout.read(4))
         return json.loads(self.proc.stdout.read(length))
 
@@ -93,14 +117,6 @@ def test_shim_roundtrip_and_lock_broadcast(running_server, tmp_path, card):
         assert shim.close() == 0
 
 
-def test_shim_exits_when_agent_missing(tmp_path):
-    cfg = tmp_path / "cfg" / "seedkeeper-agent"
-    cfg.mkdir(parents=True)
-    (cfg / "config.json").write_text(json.dumps({"settings": {"shim_autostart_agent": False}}))
-    shim = ShimProcess(str(tmp_path / "missing.sock"), tmp_path)
-    assert shim.proc.wait(10) == 1
-
-
 def test_oversized_frame_closes_connection(running_server):
     import socket
     _, address = running_server
@@ -111,12 +127,54 @@ def test_oversized_frame_closes_connection(running_server):
     assert s.recv(10) == b""
 
 
-def test_shim_exits_cleanly_when_agent_stops(running_server, tmp_path):
-    # Reported: Ctrl+C on the agent made the shim abort (SIGABRT), which Ubuntu shows as a crash.
-    server, address = running_server
-    shim = ShimProcess(address, tmp_path)
+def no_autostart_config(tmp_path):
+    cfg = tmp_path / "cfg" / "seedkeeper-agent"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "config.json").write_text(json.dumps({"settings": {"shim_autostart_agent": False}}))
+
+
+def test_shim_survives_agent_restart(server_thread, tmp_path, card):
+    no_autostart_config(tmp_path)
+    shim = ShimProcess(server_thread.address, tmp_path)
     ext = FakeExtension(shim.send)
     ext.change_public_keys()
-    for conn in list(server.connections):  # the agent goes away; the browser keeps stdin open
-        server.loop.call_soon_threadsafe(conn.transport.close)
-    assert shim.proc.wait(10) == 0
+    assert ext.request("get-databasehash")["hash"] == card.card_id()
+
+    server_thread.stop()  # e.g. Ctrl+C on the agent
+    assert shim.read() == {"action": "database-locked"}
+    reply = ext.request("get-databasehash")  # answered by the shim, without waiting
+    assert reply["errorCode"] == 1 and "not running" in reply["error"]
+    assert shim.proc.poll() is None  # still alive
+
+    server_thread.start()
+    assert shim.read() == {"action": "agent-connected"}
+    ext.change_public_keys()  # what the extension does on agent-connected
+    assert ext.request("get-databasehash")["hash"] == card.card_id()
+    assert shim.close() == 0
+
+
+def test_shim_waits_for_an_agent_started_later(unlocked, tmp_path, card):
+    no_autostart_config(tmp_path)
+    st = ServerThread(unlocked, str(tmp_path / "late" / "agent.sock"))
+    shim = ShimProcess(st.address, tmp_path)
+    try:
+        reply = shim.send({"action": "change-public-keys", "publicKey": "x", "nonce": "x", "clientID": "x"})
+        assert reply == {"action": "change-public-keys", "errorCode": 1, "error": "Seedkeeper Agent is not running"}
+        st.start()
+        assert shim.read() == {"action": "agent-connected"}
+        ext = FakeExtension(shim.send)
+        ext.change_public_keys()
+        assert ext.request("get-databasehash")["hash"] == card.card_id()
+    finally:
+        assert shim.close() == 0
+        st.stop()
+
+
+def test_shim_exits_cleanly_when_browser_closes_while_agent_down(server_thread, tmp_path):
+    # Reported: the shim aborted (SIGABRT, shown by Ubuntu as a crash) around agent shutdown.
+    no_autostart_config(tmp_path)
+    shim = ShimProcess(server_thread.address, tmp_path)
+    FakeExtension(shim.send).change_public_keys()
+    server_thread.stop()
+    assert shim.read() == {"action": "database-locked"}
+    assert shim.close() == 0

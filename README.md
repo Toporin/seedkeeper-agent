@@ -49,7 +49,11 @@ Brave, Edge, Vivaldi, Firefox; `--all-browsers` writes them all). On Windows it 
 .venv/bin/python -m seedkeeper_agent run --no-gui --mock-card   # simulated card, PIN 123456
 ```
 
-If the agent is not running, the shim starts it (setting `shim_autostart_agent`).
+If the agent is not running when the browser launches the shim, the shim starts it (setting
+`shim_autostart_agent`). The shim then stays open for as long as the browser keeps the extension's port: when the
+agent stops or restarts, it shows the card as locked in the extension, answers requests with "Seedkeeper Agent is
+not running", and reconnects when the agent is back (it never restarts the agent itself at that point, so the agent
+can be kept stopped). It then sends `agent-connected`, and the extension exchanges keys again: no Reload needed.
 `--mock-card [FILE]` stores secrets **in plaintext** (default `<config>/mock-card.json`): development only.
 
 Then in the browser: click the extension icon, **Connect**, accept in the agent window. Inserting the card opens the

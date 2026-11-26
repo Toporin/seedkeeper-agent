@@ -168,8 +168,8 @@ class AgentServer:
         self.session.set_client_count(len(self.connections))
 
     def _on_session_event(self, event: str):
-        if self.loop is None:
-            return
+        if self.loop is None or self.loop.is_closed():
+            return  # e.g. the final lock when the agent stops: no browser left to tell
         self.loop.call_soon_threadsafe(self._broadcast, {"action": event})
 
     def _broadcast(self, message: dict):

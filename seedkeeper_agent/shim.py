@@ -16,7 +16,8 @@ import time
 from pathlib import Path
 
 from .config import Config
-from .framing import NATIVE_HEADER, SOCKET_HEADER, FrameError, encode_json, read_frame, write_frame
+from .framing import (NATIVE_HEADER, SOCKET_HEADER, FrameError, decode_json, encode_json, read_frame,
+                      write_frame)
 from .paths import runtime_dir, socket_address
 
 logger = logging.getLogger("seedkeeper_agent.shim")
@@ -122,15 +123,112 @@ def browser_name() -> str:
     return ""
 
 
-def relay(src, dst, src_header, dst_header):
-    try:
+# Sent to the browser when the agent becomes reachable again after an interruption.
+# The restarted agent has forgotten the session keys: the extension redoes the key exchange.
+AGENT_CONNECTED = {"action": "agent-connected"}
+# Sent to the browser when the agent goes away: the extension shows the card as locked.
+DATABASE_LOCKED = {"action": "database-locked"}
+RECONNECT_INTERVAL_SECONDS = 1.0
+NOT_RUNNING_ERROR_CODE = 1  # DATABASE_NOT_OPENED: the extension shows the card as locked
+NOT_RUNNING_MESSAGE = "Seedkeeper Agent is not running"
+
+
+class Shim:
+    """Relays between the browser and the agent, and outlives the agent.
+
+    The browser keeps this process for as long as the extension's port is open. If the
+    agent stops or restarts, the shim answers requests itself with an error and retries
+    the agent every second, then tells the extension to exchange keys again. It only
+    starts the agent at launch (setting shim_autostart_agent), never in the retry loop,
+    so the agent can be kept stopped.
+    """
+
+    def __init__(self, address: str, hello: dict, browser_in, browser_out, autostart: bool):
+        self.address = address
+        self.hello = hello
+        self.browser_in = browser_in
+        self.browser_out = browser_out
+        self.autostart = autostart
+        self.agent = None
+        self._agent_lock = threading.Lock()
+        self._out_lock = threading.Lock()
+        self.first_attempt_done = threading.Event()
+
+    def send_browser(self, payload: bytes) -> None:
+        with self._out_lock:
+            write_frame(self.browser_out, payload, NATIVE_HEADER)
+
+    def _connect(self, first: bool):
+        if first:
+            return connect_or_start(self.address, self.autostart)
+        return connect(self.address)
+
+    def agent_loop(self) -> None:
+        """Connects to the agent, relays its messages to the browser, reconnects when it goes away."""
+        first = True
         while True:
-            payload = read_frame(src, src_header)
-            if payload is None:
-                break
-            write_frame(dst, payload, dst_header)
-    except (OSError, FrameError) as exc:
-        logger.debug("relay stopped: %s", exc)
+            try:
+                agent = self._connect(first)
+                write_frame(agent, encode_json(self.hello), SOCKET_HEADER)
+            except OSError as exc:
+                if first:
+                    logger.warning("%s (%s); retrying", NOT_RUNNING_MESSAGE, exc)
+                agent = None
+            if agent is not None:
+                with self._agent_lock:
+                    self.agent = agent
+                if not first:
+                    # The extension has seen the agent missing (at launch or after a restart)
+                    self.send_browser(encode_json(AGENT_CONNECTED))
+            first = False
+            self.first_attempt_done.set()
+
+            if agent is not None:
+                try:
+                    while True:
+                        payload = read_frame(agent, SOCKET_HEADER)
+                        if payload is None:
+                            break
+                        self.send_browser(payload)
+                except (OSError, FrameError) as exc:
+                    logger.debug("agent connection lost: %s", exc)
+                with self._agent_lock:
+                    self.agent = None
+                agent.close()
+                logger.warning("Seedkeeper Agent disconnected; waiting for it to come back")
+                self.send_browser(encode_json(DATABASE_LOCKED))
+            time.sleep(RECONNECT_INTERVAL_SECONDS)
+
+    def forward(self, payload: bytes) -> None:
+        """Browser to agent. Without an agent, answer the request with an error at once:
+        the extension waits for a reply to most requests and would hang otherwise."""
+        with self._agent_lock:
+            agent = self.agent
+            if agent is not None:
+                try:
+                    write_frame(agent, payload, SOCKET_HEADER)
+                    return
+                except OSError as exc:
+                    logger.debug("write to agent failed: %s", exc)
+        try:
+            action = decode_json(payload).get("action", "")
+        except (ValueError, FrameError):
+            action = ""
+        self.send_browser(encode_json({"action": action, "errorCode": NOT_RUNNING_ERROR_CODE,
+                                       "error": NOT_RUNNING_MESSAGE}))
+
+    def run(self) -> None:
+        threading.Thread(target=self.agent_loop, name="agent", daemon=True).start()
+        # Hold the first requests until the first connection attempt (which may start the agent)
+        self.first_attempt_done.wait(CONNECT_TIMEOUT_SECONDS + 5)
+        try:
+            while True:
+                payload = read_frame(self.browser_in, NATIVE_HEADER)
+                if payload is None:
+                    break  # the browser closed the port
+                self.forward(payload)
+        except (OSError, FrameError) as exc:
+            logger.debug("browser connection lost: %s", exc)
 
 
 def main(argv=None) -> int:
@@ -145,26 +243,12 @@ def main(argv=None) -> int:
         msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
 
     autostart = bool(Config().settings.get("shim_autostart_agent", True))
-    try:
-        agent = connect_or_start(socket_address(), autostart)
-    except OSError as exc:
-        logger.error("Seedkeeper Agent is not running (%s)", exc)
-        return 1
-
-    write_frame(agent, encode_json({"type": "hello", "origin": origin, "browser": browser_name()}), SOCKET_HEADER)
-
-    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
-
-    def upstream():
-        relay(stdin, agent, NATIVE_HEADER, SOCKET_HEADER)
-        agent.close()  # browser closed the port: unblock the downstream relay
-
-    threading.Thread(target=upstream, daemon=True).start()
-    relay(agent, stdout, SOCKET_HEADER, NATIVE_HEADER)  # returns when either side closes
-    agent.close()
-    # Exit now. A normal interpreter shutdown aborts (SIGABRT, reported by Ubuntu as a crash)
-    # when the upstream thread is still blocked reading stdin, e.g. when the agent stops first.
-    stdout.flush()
+    hello = {"type": "hello", "origin": origin, "browser": browser_name()}
+    shim = Shim(socket_address(), hello, sys.stdin.buffer, sys.stdout.buffer, autostart)
+    shim.run()
+    # Exit at once: a normal interpreter shutdown aborts (SIGABRT, reported by Ubuntu as a
+    # crash) while the agent thread is blocked on its socket.
+    sys.stdout.buffer.flush()
     os._exit(0)
 
 
