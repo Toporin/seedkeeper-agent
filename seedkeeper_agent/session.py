@@ -1,16 +1,17 @@
 """Card session: lock state, the in-memory site index, and every card operation.
 
-The site index maps secret IDs to sites. It is built from secret labels at unlock,
-lives only in this process, and is never sent to the extension: get-logins
-returns matching entries without passwords, and get-credential re-checks the
-match and exports a single secret.
+The site index maps secret IDs to sites. It is built at unlock from the headers of
+Password secrets with subtype 0x01, whose label holds descriptor, login and url (see
+secret_format.py), so no password is exported to build it. It lives only in this
+process and is never sent to the extension: get-logins returns matching entries
+without passwords, and get-credential re-checks the match and exports a single secret.
 """
 
 import collections
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 from . import matching
@@ -18,8 +19,8 @@ from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent,
                    WrongPin)
 from .config import Config
 from .constants import SECRET_TYPE_PASSWORD, ErrorCode
-from .secret_format import (PasswordSecret, SecretFormatError, build_label, decode_password_secret,
-                            encode_password_secret, parse_label)
+from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
+                            encode_password)
 from .ui import UserInterface
 
 logger = logging.getLogger(__name__)
@@ -45,13 +46,30 @@ class AgentError(Exception):
 @dataclass
 class IndexEntry:
     sid: int
-    label: str
-    host: str
-    login_hint: str
-    exact_host: bool
+    meta: LabelMeta
     fingerprint: str
-    urls: List[str] = field(default_factory=list)  # known only after an export or a scan
-    labelled: bool = True  # False for entries found by the legacy scan
+
+    @property
+    def urls(self) -> List[str]:
+        return self.meta.url.split()
+
+    @property
+    def login(self) -> str:
+        return self.meta.login
+
+    @property
+    def site(self) -> str:
+        """Display name: the descriptor, or the first domain of the url field."""
+        if self.meta.descriptor:
+            return self.meta.descriptor
+        parsed = matching.parse_url(self.urls[0].replace("*.", "", 1)) if self.urls else None
+        return matching.display_host(parsed.host) if parsed else self.meta.url
+
+
+@dataclass
+class Credential:
+    login: str
+    password: str
 
 
 class Session:
@@ -228,67 +246,22 @@ class Session:
                 raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Cannot read the card: {exc}") from exc
             self._card_id = card_id
             self._index = {}
+            ignored = 0
             for header in headers:
                 if header.type != SECRET_TYPE_PASSWORD:
                     continue
-                info = parse_label(header.label)
-                if info is None:
+                meta = header.meta
+                # Only Password secrets with subtype 0x01 and a url can be matched with sites.
+                # The default subtype (login and url inside the secret) is deprecated.
+                if meta is None or not meta.url.strip():
+                    ignored += 1
                     continue
-                self._index[header.sid] = IndexEntry(
-                    sid=header.sid, label=header.label, host=matching.normalize_host(info.host),
-                    login_hint=info.login_hint, exact_host=info.exact_host, fingerprint=header.fingerprint)
+                self._index[header.sid] = IndexEntry(sid=header.sid, meta=meta, fingerprint=header.fingerprint)
         self.touch()
         audit.info("unlocked: %d site entries indexed", len(self._index))
+        if ignored:
+            logger.info("%d password entries ignored: deprecated format, or no website in their label", ignored)
         self._set_state(STATE_UNLOCKED, f"{len(self._index)} logins")
-
-    def unlabeled_password_count(self) -> int:
-        with self._card_lock:
-            headers = self._list_headers()
-        return sum(1 for h in headers if h.type == SECRET_TYPE_PASSWORD and h.sid not in self._index)
-
-    def _list_headers(self):
-        self.card_id()
-        try:
-            return self.card.list_headers()
-        except CardError as exc:
-            raise self._handle_card_failure(exc) from exc
-
-    def scan_unlabeled(self) -> int:
-        """One-time scan, with consent, of PASSWORD entries not created by the agent:
-        exports each one to read its URL field. The result stays in memory."""
-        with self._card_lock:
-            headers = [h for h in self._list_headers()
-                       if h.type == SECRET_TYPE_PASSWORD and h.sid not in self._index]
-        if not headers:
-            return 0
-        accepted, _ = self.ui.confirm(
-            "Index other password entries",
-            f"{len(headers)} password entries on the card were not created by the Seedkeeper Agent. "
-            "To match them with websites, the agent must export each one once to read its URL. "
-            "Nothing is written to disk.")
-        if not accepted:
-            return 0
-        added = 0
-        for header in headers:
-            try:
-                with self._card_lock:
-                    data, fingerprint = self.card.export_secret(header.sid)
-                secret = decode_password_secret(data)
-            except SecretFormatError:
-                continue
-            except CardError as exc:
-                raise self._handle_card_failure(exc) from exc
-            if fingerprint != header.fingerprint or not secret.urls:
-                continue
-            parsed = matching.parse_url(secret.urls[0].replace("*.", "", 1))
-            if parsed is None:
-                continue
-            self._index[header.sid] = IndexEntry(
-                sid=header.sid, label=header.label, host=parsed.host, login_hint=secret.login,
-                exact_host=False, fingerprint=header.fingerprint, urls=secret.urls, labelled=False)
-            added += 1
-        audit.info("legacy scan: %d entries indexed", added)
-        return added
 
     # ---------------------------------------------------------------- lookups
 
@@ -297,13 +270,13 @@ class Session:
         self.touch()
         results = []
         for entry in list(self._index.values()):
-            match = matching.match_entry(url, submit_url, entry.host, entry.exact_host, entry.urls)
+            match = matching.match_entry(url, submit_url, entry.urls)
             if match is None:
                 continue
             results.append({
                 "sid": entry.sid,
-                "login": entry.login_hint,
-                "name": matching.display_host(entry.host),
+                "login": entry.login,
+                "name": entry.site,
                 "rank": match.rank,
                 "autoFill": match.auto_fill,
                 "warnings": match.reasons,
@@ -330,15 +303,15 @@ class Session:
         self._export_times.append(self._last_export)
 
     def get_credential(self, sid: int, url: str, submit_url: Optional[str], manual: bool,
-                       requester: str) -> PasswordSecret:
+                       requester: str) -> Credential:
         card_id = self.card_id()
         entry = self._index.get(sid)
         if entry is None:
             raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown entry")
         page = matching.parse_url(url)
-        match = matching.match_entry(url, submit_url, entry.host, entry.exact_host, entry.urls)
+        match = matching.match_entry(url, submit_url, entry.urls)
         if page is None or match is None:
-            audit.warning("refused: entry %d (%s) requested for non-matching %s", sid, entry.host, url)
+            audit.warning("refused: entry %d (%s) requested for non-matching %s", sid, entry.meta.url, url)
             raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry does not match this site")
 
         approved_by_warning = False
@@ -347,8 +320,8 @@ class Session:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Automatic fill not allowed here")
             accepted, _ = self.ui.confirm(
                 "Fill a password on a less safe page?",
-                f"{requester} wants to fill the login '{entry.login_hint}' of "
-                f"{matching.display_host(entry.host)} into {matching.display_host(page.host)}.\n"
+                f"{requester} wants to fill the login '{entry.login}' of "
+                f"{entry.site} into {matching.display_host(page.host)}.\n"
                 f"Reason: {'; '.join(match.reasons)}.", warning=True)
             if not accepted:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Fill cancelled")
@@ -360,32 +333,30 @@ class Session:
         self._rate_limit()
         try:
             with self._card_lock:
-                data, fingerprint = self.card.export_secret(sid)
+                exported = self.card.export_secret(sid)
         except CardError as exc:
             raise self._handle_card_failure(exc) from exc
         self.touch()
 
-        if fingerprint != entry.fingerprint:
-            audit.error("refused: entry %d fingerprint %s differs from header %s", sid, fingerprint,
-                        entry.fingerprint)
+        # The exported header is covered by the card's signature with the data: check that the
+        # entry is still the one indexed (same format, login and site) and still matches the page.
+        header = exported.header
+        if exported.fingerprint != entry.fingerprint or header.fingerprint != entry.fingerprint:
+            audit.error("refused: entry %d fingerprint %s differs from the indexed %s", sid,
+                        exported.fingerprint, entry.fingerprint)
             raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry fingerprint mismatch")
+        if header.subtype != SUBTYPE_LABEL_WITH_META or header.meta != entry.meta:
+            audit.error("refused: entry %d label changed since the card was unlocked", sid)
+            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry changed on the card: lock and unlock it")
+        if matching.match_entry(url, submit_url, header.meta.url.split()) is None:
+            audit.error("refused: exported entry %d does not match %s", sid, url)
+            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry does not match this site")
         try:
-            secret = decode_password_secret(data)
+            password = decode_password(exported.data)
         except SecretFormatError as exc:
             raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Unreadable entry: {exc}") from exc
-
-        if secret.urls:
-            primary = matching.parse_url(secret.urls[0].replace("*.", "", 1))
-            if primary is None or primary.host != entry.host:
-                audit.error("refused: entry %d label host %s differs from its URL %s", sid, entry.host,
-                            secret.urls[0])
-                raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry label does not match its URL")
-            if matching.match_entry(url, submit_url, None, entry.exact_host, secret.urls) is None:
-                audit.error("refused: entry %d URLs do not match %s", sid, url)
-                raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry URL does not match this site")
-            entry.urls = secret.urls
-        audit.info("exported entry %d (%s) for %s, requested by %s", sid, entry.host, page.host, requester)
-        return secret
+        audit.info("exported entry %d (%s) for %s, requested by %s", sid, entry.meta.url, page.host, requester)
+        return Credential(login=header.meta.login, password=password)
 
     def _check_approval(self, card_id: str, entry: IndexEntry, page_host: str, requester: str) -> None:
         mode = self.config.settings["approval_mode"]
@@ -399,7 +370,7 @@ class Session:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Denied for this site")
         accepted, remember = self.ui.confirm(
             "Allow password fill?",
-            f"{requester} requests the password of '{entry.login_hint}' "
+            f"{requester} requests the password of '{entry.login}' "
             f"for {matching.display_host(page_host)}.",
             remember_option=(mode == "first"))
         if mode == "first" and remember:
@@ -421,15 +392,19 @@ class Session:
         old = None
         if sid is not None:
             old = self._index.get(sid)
-            if old is None or matching.match_entry(url, None, old.host, old.exact_host, old.urls) is None:
+            if old is None or matching.match_entry(url, None, old.urls) is None:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry to update does not match this site")
 
-        secret = PasswordSecret(password=password, login=login or "", url=matching.short_url(url))
+        # Keep the descriptor of an updated entry; new entries have none (the site is shown instead)
+        meta = LabelMeta(descriptor=old.meta.descriptor if old else "", login=login or "",
+                         url=matching.compact_domain(url))
         try:
-            data = encode_password_secret(secret)
-            label = build_label(page.host, login or "")
+            data = encode_password(password)
+            label = encode_label(meta)
         except SecretFormatError as exc:
-            raise AgentError(ErrorCode.UNKNOWN_ERROR, str(exc)) from exc
+            raise AgentError(ErrorCode.UNKNOWN_ERROR,
+                             f"Cannot store this login on the card: {exc}. Login and website together "
+                             "must fit in 124 bytes.") from exc
 
         site = matching.display_host(page.host)
         if old:
@@ -442,11 +417,11 @@ class Session:
 
         try:
             with self._card_lock:
-                new_sid, fingerprint = self.card.import_secret(SECRET_TYPE_PASSWORD, label, data)
+                new_sid, fingerprint = self.card.import_secret(SECRET_TYPE_PASSWORD, SUBTYPE_LABEL_WITH_META,
+                                                               label, data)
         except CardError as exc:
             raise self._handle_card_failure(exc) from exc
-        self._index[new_sid] = IndexEntry(sid=new_sid, label=label, host=page.host, login_hint=login or "",
-                                          exact_host=False, fingerprint=fingerprint, urls=secret.urls)
+        self._index[new_sid] = IndexEntry(sid=new_sid, meta=meta, fingerprint=fingerprint)
         # the user just confirmed this login for this site
         self.config.set_approval(card_id, fingerprint, page.host, "allow")
         self.touch()

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .constants import EXPORT_ALLOWED
+from .secret_format import LabelMeta, SecretFormatError, decode_label, is_password_with_meta
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +50,28 @@ class CardFull(CardError):
 class SecretHeader:
     sid: int
     type: int
-    label: str
+    subtype: int
+    label: bytes  # raw label bytes, as stored on the card
     fingerprint: str  # 8 hex chars
     export_rights: int
+
+    @property
+    def meta(self) -> Optional[LabelMeta]:
+        """Descriptor, login and url of a Password secret with subtype 0x01; None for any other
+        secret, or if its label is malformed."""
+        if not is_password_with_meta(self.type, self.subtype):
+            return None
+        try:
+            return decode_label(self.label)
+        except SecretFormatError:
+            return None
+
+
+@dataclass
+class ExportedSecret:
+    data: bytes
+    fingerprint: str  # computed from the data and checked against the header
+    header: SecretHeader  # as returned with the export, covered by the card's signature
 
 
 class CardBackend:
@@ -76,12 +96,12 @@ class CardBackend:
     def list_headers(self) -> List[SecretHeader]:
         raise NotImplementedError
 
-    def export_secret(self, sid: int) -> Tuple[bytes, str]:
-        """Plain export. Returns (secret bytes, fingerprint)."""
+    def export_secret(self, sid: int) -> ExportedSecret:
+        """Plain export of one secret, with its header."""
         raise NotImplementedError
 
-    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
-        """Returns (sid, fingerprint)."""
+    def import_secret(self, secret_type: int, subtype: int, label: bytes, data: bytes) -> Tuple[int, str]:
+        """Plain import, exportable in plaintext. Returns (sid, fingerprint)."""
         raise NotImplementedError
 
     def delete_secret(self, sid: int) -> bool:
@@ -122,8 +142,14 @@ class MockCard(CardBackend):
         self._unlocked = False
 
     def tamper(self, sid: int, data: bytes) -> None:
+        """Replace the data but keep the header (and its fingerprint)."""
         header, _ = self._secrets[sid]
         self._secrets[sid] = (header, data)
+
+    def relabel(self, sid: int, label: bytes) -> None:
+        """Change the label of a secret, as another tool could between index and export."""
+        header, data = self._secrets[sid]
+        header.label = label
 
     # persistence
     def _load(self):
@@ -132,7 +158,8 @@ class MockCard(CardBackend):
         state = json.loads(self._path.read_text())
         self._authentikey = bytes.fromhex(state["authentikey"])
         for item in state["secrets"]:
-            header = SecretHeader(item["sid"], item["type"], item["label"], item["fingerprint"],
+            label = bytes.fromhex(item["label_hex"]) if "label_hex" in item else item.get("label", "").encode()
+            header = SecretHeader(item["sid"], item["type"], item.get("subtype", 0), label, item["fingerprint"],
                                   item.get("export_rights", EXPORT_ALLOWED))
             self._secrets[header.sid] = (header, bytes.fromhex(item["data"]))
         self._next_sid = max(self._secrets, default=0) + 1
@@ -142,8 +169,8 @@ class MockCard(CardBackend):
             return
         state = {
             "authentikey": self._authentikey.hex(),
-            "secrets": [dict(sid=h.sid, type=h.type, label=h.label, fingerprint=h.fingerprint,
-                             export_rights=h.export_rights, data=d.hex())
+            "secrets": [dict(sid=h.sid, type=h.type, subtype=h.subtype, label_hex=h.label.hex(),
+                             fingerprint=h.fingerprint, export_rights=h.export_rights, data=d.hex())
                         for h, d in self._secrets.values()],
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,19 +215,21 @@ class MockCard(CardBackend):
         self._require_unlocked()
         return [h for h, _ in self._secrets.values()]
 
-    def export_secret(self, sid: int) -> Tuple[bytes, str]:
+    def export_secret(self, sid: int) -> ExportedSecret:
         self._require_unlocked()
         if sid not in self._secrets:
             raise CardError("secret not found")
         header, data = self._secrets[sid]
         self.export_count += 1
-        return data, fingerprint_of(data)
+        return ExportedSecret(data, fingerprint_of(data), SecretHeader(**vars(header)))
 
-    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
+    def import_secret(self, secret_type: int, subtype: int, label: bytes, data: bytes) -> Tuple[int, str]:
         self._require_unlocked()
+        if len(label) > 127:
+            raise CardError("label too long")
         sid = self._next_sid
         self._next_sid += 1
-        header = SecretHeader(sid, secret_type, label, fingerprint_of(data), EXPORT_ALLOWED)
+        header = SecretHeader(sid, secret_type, subtype, bytes(label), fingerprint_of(data), EXPORT_ALLOWED)
         self._secrets[sid] = (header, data)
         self._save()
         return sid, header.fingerprint
@@ -328,6 +357,8 @@ class PysatochipCard(CardBackend):
             raise CardError(str(exc)) from exc
         except m.SeedKeeperError as exc:
             raise CardError(str(exc)) from exc
+        except ValueError as exc:  # e.g. malformed structured label refused before import
+            raise CardError(str(exc)) from exc
 
     def card_id(self) -> str:
         with self._lock:
@@ -337,21 +368,32 @@ class PysatochipCard(CardBackend):
                 self._card_id = hashlib.sha256(raw).hexdigest()
             return self._card_id
 
+    @staticmethod
+    def _header(h: dict) -> SecretHeader:
+        # The agent decodes the raw label itself (SecretHeader.meta) rather than using
+        # pysatochip's 'label_dict', so the mock and the real card go through the same code.
+        return SecretHeader(h["id"], h["type"], h.get("subtype", 0), bytes(h.get("label_list", [])),
+                            h.get("fingerprint", ""), h.get("export_rights", 0))
+
     def list_headers(self) -> List[SecretHeader]:
         with self._lock:
             headers = self._call(self._cc.seedkeeper_list_secret_headers)
-        return [SecretHeader(h["id"], h["type"], h.get("label", ""), h.get("fingerprint", ""),
-                             h.get("export_rights", 0)) for h in headers]
+        return [self._header(h) for h in headers]
 
-    def export_secret(self, sid: int) -> Tuple[bytes, str]:
+    def export_secret(self, sid: int) -> ExportedSecret:
         with self._lock:
-            # pysatochip verifies the authentikey signature and the fingerprint
+            # pysatochip verifies the authentikey signature over header + data, and the
+            # fingerprint of the data against the header
             result = self._call(self._cc.seedkeeper_export_secret, sid)
-        return bytes(result["secret_list"]), result["fingerprint"]
+        return ExportedSecret(bytes(result["secret_list"]), result["fingerprint_from_secret"],
+                              self._header(result))
 
-    def import_secret(self, secret_type: int, label: str, data: bytes) -> Tuple[int, str]:
+    def import_secret(self, secret_type: int, subtype: int, label: bytes, data: bytes) -> Tuple[int, str]:
         with self._lock:
-            header = self._cc.make_header(secret_type, EXPORT_ALLOWED, label)
+            try:
+                header = self._cc.make_header(secret_type, EXPORT_ALLOWED, list(label), subtype)
+            except ValueError as exc:
+                raise CardError(str(exc)) from exc
             return self._call(self._cc.seedkeeper_import_secret,
                               {"header": header, "secret_list": list(data)})
 

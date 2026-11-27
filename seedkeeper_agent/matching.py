@@ -4,11 +4,11 @@ Rules:
 1. Scheme: an https page never gets an http entry automatically; on an http page
    every match is manual-only.
 2. Host: exact host ranks first; an entry for example.com also matches
-   login.example.com (never the reverse) unless the entry is exact-host only.
+   login.example.com (never the reverse).
 3. A leading "www." is ignored.
 4. If the entry URL has a port, it must match.
 5. Path only ranks results.
-6. Wildcards (*.example.co.uk) only in additional URLs, never covering a public suffix.
+6. Wildcards (*.example.co.uk) never cover a public suffix.
 7. A submit URL on another registrable domain than both page and entry makes the
    match manual-only.
 8. Results are sorted by rank; the extension auto-fills only a single match.
@@ -147,16 +147,13 @@ def _path_bonus(entry_path: str, page_path: str) -> int:
     return 0
 
 
-def match_url(page: ParsedUrl, entry_url: str, exact_host: bool = False,
-              allow_wildcard: bool = False) -> Optional[MatchResult]:
+def match_url(page: ParsedUrl, entry_url: str) -> Optional[MatchResult]:
     """Match one entry URL against the page. Returns None if it does not match."""
     if page.scheme not in ("http", "https"):
         return None
 
     wildcard = entry_url.strip().split("://", 1)[-1].startswith("*.")
     if wildcard:
-        if not allow_wildcard:
-            return None
         entry_url = entry_url.replace("*.", "", 1)
     entry = parse_url(entry_url)
     if entry is None:
@@ -175,7 +172,7 @@ def match_url(page: ParsedUrl, entry_url: str, exact_host: bool = False,
             return None
     elif page.host == entry.host:
         result.rank = RANK_EXACT_HOST
-    elif not exact_host and page.host.endswith("." + entry.host) and not is_public_suffix(entry.host):
+    elif page.host.endswith("." + entry.host) and not is_public_suffix(entry.host):
         result.rank = RANK_SUBDOMAIN
     else:
         return None
@@ -197,25 +194,20 @@ def match_url(page: ParsedUrl, entry_url: str, exact_host: bool = False,
     return result
 
 
-def match_entry(page_url: str, submit_url: Optional[str], label_host: Optional[str],
-                exact_host: bool, additional_urls: List[str]) -> Optional[MatchResult]:
-    """Best match of a page against an entry (label host plus URLs from the secret)."""
+def match_entry(page_url: str, submit_url: Optional[str], entry_urls: List[str]) -> Optional[MatchResult]:
+    """Best match of a page against an entry's URLs (the url field of its label, which may
+    list several domains separated by spaces)."""
     page = parse_url(page_url)
     if page is None or page.scheme is None:
         return None
 
     best: Optional[MatchResult] = None
-    candidates = []
-    if label_host:
-        candidates.append((label_host, exact_host, False))
-    for url in additional_urls:
-        candidates.append((url, exact_host, True))
     entry_domains = set()
-    for url, exact, wildcard_ok in candidates:
+    for url in entry_urls:
         parsed = parse_url(url.replace("*.", "", 1))
         if parsed:
             entry_domains.add(registrable_domain(parsed.host))
-        res = match_url(page, url, exact_host=exact, allow_wildcard=wildcard_ok)
+        res = match_url(page, url)
         if res and (best is None or res.rank > best.rank):
             best = res
     if best is None:
@@ -235,13 +227,17 @@ def match_entry(page_url: str, submit_url: Optional[str], label_host: Optional[s
     return best
 
 
-def short_url(page_url: str) -> str:
-    """URL stored when saving: scheme://host[:port], following KeePassXC's advice."""
+def compact_domain(page_url: str) -> str:
+    """Domain stored in a new entry's label: the host (Punycode, without "www."), plus
+    ":port" if it is not the scheme's default. E.g. https://www.example.com/login ->
+    example.com, http://intranet:8080/ -> intranet:8080. The scheme is not stored: an
+    http page is never auto-filled anyway (rule 1)."""
     page = parse_url(page_url)
     if page is None:
         return ""
-    netloc = page.host if page.port is None else f"{page.host}:{page.port}"
-    return f"{page.scheme or 'https'}://{netloc}"
+    if page.port is None or page.port == DEFAULT_PORTS.get(page.scheme or "https"):
+        return page.host
+    return f"{page.host}:{page.port}"
 
 
 def display_host(host: str) -> str:

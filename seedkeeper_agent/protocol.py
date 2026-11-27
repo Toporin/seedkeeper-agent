@@ -264,8 +264,8 @@ class ProtocolHandler:
         url = self._str(message, "url")
         submit_url = self._str(message, "submitUrl", required=False)
         manual = message.get("manual") == "true"
-        secret = self.session.get_credential(sid, url, submit_url, manual, browser)
-        return {"uuid": str(sid), "login": secret.login, "password": secret.password, "hash": card_id}
+        credential = self.session.get_credential(sid, url, submit_url, manual, browser)
+        return {"uuid": str(sid), "login": credential.login, "password": credential.password, "hash": card_id}
 
     def _do_set_login(self, message, request, browser):
         self._hash_or_unlock(request, browser)

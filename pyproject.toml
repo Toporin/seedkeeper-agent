@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.10"
 dependencies = [
-    "pysatochip>=0.18.9",
+    "pysatochip>=0.18.10",  # Password subtype 0x01 (encode/decode_password_label)
     "pyscard>=2.0",
     "PyNaCl>=1.5",
     "publicsuffixlist>=1.0",

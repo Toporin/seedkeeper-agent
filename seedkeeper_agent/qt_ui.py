@@ -109,7 +109,6 @@ class QtUserInterface(UserInterface):
         self.tray = None
         self.on_lock: Optional[Callable[[], None]] = None
         self.on_unlock: Optional[Callable[[], None]] = None
-        self.on_scan: Optional[Callable[[], None]] = None
         self.on_quit: Optional[Callable[[], None]] = None
 
     def setup_tray(self):
@@ -123,8 +122,7 @@ class QtUserInterface(UserInterface):
         self._status_action.setEnabled(False)
         menu.addAction(self._status_action)
         menu.addSeparator()
-        for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock"),
-                           ("Index other password entries...", "on_scan")):
+        for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock")):
             action = QAction(text, menu)
             action.triggered.connect(lambda checked=False, a=attr: self._callback(a))
             menu.addAction(action)

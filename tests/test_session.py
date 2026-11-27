@@ -5,14 +5,20 @@ import pytest
 
 from seedkeeper_agent.card import WrongPin
 from seedkeeper_agent.constants import SECRET_TYPE_PASSWORD, ErrorCode
-from seedkeeper_agent.secret_format import PasswordSecret, encode_password_secret
+from seedkeeper_agent.secret_format import SUBTYPE_LABEL_WITH_META, LabelMeta, encode_label, encode_password
 from seedkeeper_agent.session import STATE_LOCKED, STATE_NO_CARD, STATE_UNLOCKED, AgentError, Session
 from seedkeeper_agent.ui import ScriptedUserInterface
 
 
-def add(card, label, password="pw", login="bob", url="https://example.org"):
-    sid, _ = card.import_secret(SECRET_TYPE_PASSWORD, label,
-                                encode_password_secret(PasswordSecret(password, login, url)))
+def add(card, login="bob", url="example.org", password="pw", descriptor=""):
+    """A Password secret with subtype 0x01, as the agent saves them."""
+    sid, _ = card.import_secret(SECRET_TYPE_PASSWORD, SUBTYPE_LABEL_WITH_META,
+                                encode_label(LabelMeta(descriptor, login, url)), encode_password(password))
+    return sid
+
+
+def add_raw(card, secret_type, subtype, label: bytes, data: bytes):
+    sid, _ = card.import_secret(secret_type, subtype, label, data)
     return sid
 
 
@@ -63,39 +69,63 @@ def test_lock_when_browsers_closed(unlocked, clock):
     assert not unlocked.unlocked
 
 
-def test_foreign_entries_are_not_indexed_until_scan(unlocked, card, ui):
-    sid = add(card, "Bob's login")  # created by Satochip-Utils, no sk: label
+def test_only_password_entries_with_label_meta_are_indexed(unlocked, card):
+    sid = add(card, login="alice@example.org", url="example.org", descriptor="Example")
+    # Deprecated: default subtype, login and url inside the secret, free label or sk: label
+    add_raw(card, SECRET_TYPE_PASSWORD, 0x00, b"sk:example.org|bob", b"\x02pw\x03bob\x13https://example.org")
+    add_raw(card, SECRET_TYPE_PASSWORD, 0x00, b"Bob's login", b"\x02pw\x03bob\x13https://example.org")
+    # Subtype 0x01 but no website, a malformed label, or another secret type
+    add(card, login="carol", url="")
+    add_raw(card, SECRET_TYPE_PASSWORD, SUBTYPE_LABEL_WITH_META, b"example.org", encode_password("pw"))
+    add_raw(card, 0x10, SUBTYPE_LABEL_WITH_META, encode_label(LabelMeta("", "dan", "example.org")), b"\x01x")
+    before = card.export_count
     relock(unlocked, card)
-    assert unlocked.find_logins("https://example.org/", None) == []
-    assert unlocked.scan_unlabeled() == 1
-    assert [r["sid"] for r in unlocked.find_logins("https://example.org/", None)] == [sid]
+
+    assert card.export_count == before  # the index comes from the headers alone
+    assert unlocked.find_logins("https://example.org/", None) == [{
+        "sid": sid, "login": "alice@example.org", "name": "Example", "rank": 100, "autoFill": True, "warnings": []}]
 
 
-def test_label_and_url_mismatch_is_refused(unlocked, card):
-    sid = add(card, "sk:example.org|bob", url="https://evil.net")
+def test_name_defaults_to_the_site(unlocked, card):
+    add(card, url="xn--bcher-kva.example")
     relock(unlocked, card)
+    assert unlocked.find_logins("https://xn--bcher-kva.example/", None)[0]["name"] == \
+        "bücher.example (xn--bcher-kva.example)"
+
+
+def test_label_changed_since_unlock_is_refused(unlocked, card):
+    sid = add(card)
+    relock(unlocked, card)
+    card.relabel(sid, encode_label(LabelMeta("", "bob", "evil.net")))
     with pytest.raises(AgentError) as exc:
         unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
     assert exc.value.code == ErrorCode.ACTION_CANCELLED_OR_DENIED
 
 
 def test_fingerprint_mismatch_is_refused(unlocked, card):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
-    card.tamper(sid, encode_password_secret(PasswordSecret("other", "bob", "https://example.org")))
+    card.tamper(sid, encode_password("other"))
     with pytest.raises(AgentError):
         unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
 
 
-def test_additional_urls_checked_after_export(unlocked, card):
-    sid = add(card, "sk:example.org|bob", url="https://example.org https://*.example.org")
+def test_several_domains_and_wildcard_in_url(unlocked, card):
+    sid = add(card, url="example.org *.example.net")
     relock(unlocked, card)
-    secret = unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
-    assert secret.password == "pw"
+    for page in ("https://example.org/", "https://login.example.net/"):
+        assert unlocked.get_credential(sid, page, None, manual=False, requester="t").password == "pw"
+
+
+def test_get_credential_returns_login_from_the_card(unlocked, card):
+    sid = add(card, login="alice@example.org")
+    relock(unlocked, card)
+    credential = unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert (credential.login, credential.password) == ("alice@example.org", "pw")
 
 
 def test_manual_only_needs_manual_request_and_warning(unlocked, card, ui):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
     with pytest.raises(AgentError):
         unlocked.get_credential(sid, "http://example.org/", None, manual=False, requester="t")
@@ -106,7 +136,7 @@ def test_manual_only_needs_manual_request_and_warning(unlocked, card, ui):
 
 
 def test_approval_first_fill_remembered(unlocked, card, ui):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
     unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
     unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
@@ -114,7 +144,7 @@ def test_approval_first_fill_remembered(unlocked, card, ui):
 
 
 def test_approval_denied(unlocked, card, ui):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
     ui.accept = False
     with pytest.raises(AgentError):
@@ -122,7 +152,7 @@ def test_approval_denied(unlocked, card, ui):
 
 
 def test_rate_limit(unlocked, card, clock):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
     unlocked.config.settings["export_burst_limit"] = 3
     start = clock.now
@@ -135,7 +165,7 @@ def test_rate_limit(unlocked, card, clock):
 
 
 def test_card_session_reset_locks(unlocked, card):
-    sid = add(card, "sk:example.org|bob")
+    sid = add(card)
     relock(unlocked, card)
     card.logout()  # e.g. another program selected the applet
     with pytest.raises(AgentError) as exc:

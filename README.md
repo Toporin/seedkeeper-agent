@@ -56,11 +56,22 @@ can be kept stopped). It then sends `agent-connected`, and the extension exchang
 Then in the browser: click the extension icon, **Connect**, accept in the agent window. Inserting the card opens the
 PIN window; the extension receives `database-unlocked`.
 
-### First use with an existing card
+## Card format
 
-Entries saved by the agent are labelled `sk:<host>|<login>` and matched by label without exporting anything.
-Password entries created by other tools (Satochip-Utils) have free labels: use **Index other password entries...**
-in the tray menu to export each one once (with consent) and read its URL. The result stays in memory.
+The agent uses Password secrets (type `0x90`) with subtype `0x01` (`SEEDKEEPER_PASSWORD_SUBTYPE_LABEL_WITH_META`):
+
+- secret data: `[password_size(1b) | password]`;
+- header label: `[descriptor_size(1b) | descriptor | login_size(1b) | login | url_size(1b) | url]`, UTF-8, each
+  field optional but not all empty, 127 bytes at most.
+
+Login and site are therefore read from the secret headers at unlock, without exporting any password. When saving
+from the browser, the descriptor is empty and `url` is the compact domain of the page: host in Punycode without
+`www.`, plus `:port` if not the default (`accounts.google.com`, `intranet:8080`); login and domain must fit in 124
+bytes. `url` may also list several domains separated by spaces, or a wildcard such as `*.example.co.uk`.
+Updating a password imports a new secret (keeping the descriptor) and deletes the old one.
+
+Password secrets with the default subtype `0x00` (login and URL inside the secret), and the `sk:<host>|<login>`
+label convention of early test builds, are deprecated and ignored.
 
 ## Files
 
@@ -88,12 +99,12 @@ Settings (edit `config.json`, restart the agent):
 
 ## Site matching
 
-Done in the agent, on the tab URL reported by the browser (`matching.py`): exact host first, subdomains of the
-entry's host (never the reverse), `www.` ignored, port must match, path only ranks, wildcards only in the secret's
-additional URLs and never over a public suffix (bundled Public Suffix List, no network lookups). An `http:` page, an
-`http:` entry, or a form posting to a third site is **manual only**: never auto-filled, and a manual fill shows a
-warning naming both domains. After export, the agent checks the secret's fingerprint against its header and the
-secret's URL field against both the label and the page.
+Done in the agent, on the tab URL reported by the browser (`matching.py`), against the label's `url`: exact host
+first, subdomains of the entry's host (never the reverse), `www.` ignored, port must match, wildcards never over a
+public suffix (bundled Public Suffix List, no network lookups). An `http:` page or a form posting to a third site is
+**manual only**: never auto-filled, and a manual fill shows a warning naming both domains. After export, the agent
+checks the data's fingerprint, and that the header returned with it (signed by the card) still has the indexed
+login and url and still matches the page.
 
 ## Tests
 
@@ -102,7 +113,7 @@ secret's URL field against both the label and the page.
 ```
 
 Covers the secret and label format, matching rules, session (lock states, idle/browser-closed lock, approvals,
-rate limit, update = import + delete, tampered or mislabelled entries), the protocol end to end with a simulated
+rate limit, update = import + delete, tampered or relabelled entries, deprecated formats ignored), the protocol end to end with a simulated
 extension, and the socket server with the real shim process.
 
 The browser end-to-end test (real Chromium + extension + shim + agent with `--mock-card --auto-approve-for-tests`)

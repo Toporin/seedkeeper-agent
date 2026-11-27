@@ -99,16 +99,8 @@ def cmd_run(args) -> int:
     def background(fn):
         threading.Thread(target=fn, daemon=True).start()
 
-    def scan():
-        try:
-            count = session.scan_unlabeled()
-            ui.notify("Index updated", f"{count} more entries can now be matched with websites.")
-        except Exception as exc:
-            ui.notify("Cannot index entries", str(exc))
-
     ui.on_lock = lambda: background(lambda: session.lock("locked from the tray"))
     ui.on_unlock = lambda: session.request_unlock("Seedkeeper Agent", force=True)
-    ui.on_scan = lambda: background(scan)
     ui.on_quit = app.quit
     ui.setup_tray()
     try:

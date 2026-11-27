@@ -11,11 +11,7 @@ MAX_MESSAGE_SIZE = 1024 * 1024
 SECRET_TYPE_PASSWORD = 0x90
 EXPORT_ALLOWED = 0x01
 MAX_LABEL_BYTES = 127  # MAX_LABEL_SIZE in SeedKeeper.java
-MAX_FIELD_BYTES = 255  # each PASSWORD field is prefixed by a 1-byte length
-
-# Label convention for entries created by the agent: sk:<host>|<login-hint>.
-# A leading "=" before the host turns subdomain matching off for that entry.
-LABEL_PREFIX = "sk:"
+MAX_FIELD_BYTES = 255  # a password is prefixed by a 1-byte length
 
 
 class ErrorCode:

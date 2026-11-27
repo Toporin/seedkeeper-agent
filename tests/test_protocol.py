@@ -158,3 +158,34 @@ def test_get_logins_reply_is_json_serialisable(ext):
     ext.associate()
     save(ext)
     json.dumps(ext.request("get-logins", url="https://github.com/", keys=ext.keys()))
+
+
+def test_saved_login_uses_password_with_label_meta(ext, card):
+    from seedkeeper_agent.secret_format import SUBTYPE_LABEL_WITH_META, LabelMeta, decode_password
+    ext.associate()
+    save(ext, url="https://www.accounts.example.com:443/login/?next=/", login="alice@example.com", password="s3cret!")
+    [header] = card.list_headers()
+    assert (header.type, header.subtype) == (0x90, SUBTYPE_LABEL_WITH_META)
+    assert header.meta == LabelMeta(descriptor="", login="alice@example.com", url="accounts.example.com")
+    assert decode_password(card.export_secret(header.sid).data) == "s3cret!"
+
+
+def test_login_too_long_for_the_label_is_refused(ext, card):
+    ext.associate()
+    reply = save(ext, url="https://example.com/", login="a" * 120)
+    assert reply["errorCode"] == ErrorCode.UNKNOWN_ERROR and "124 bytes" in reply["error"]
+    assert card.list_headers() == []
+
+
+def test_update_keeps_the_descriptor(ext, card, unlocked):
+    from seedkeeper_agent.secret_format import SUBTYPE_LABEL_WITH_META, LabelMeta, encode_label, encode_password
+    ext.associate()
+    card.import_secret(0x90, SUBTYPE_LABEL_WITH_META, encode_label(LabelMeta("Work mail", "bob", "mail.example.com")),
+                       encode_password("old"))
+    unlocked.lock("test")
+    unlocked.unlock_with_pin("1234")
+    [entry] = ext.request("get-logins", url="https://mail.example.com/", keys=ext.keys())["entries"]
+    assert entry["name"] == "Work mail" and entry["login"] == "bob"
+    save(ext, url="https://mail.example.com/", login="bob", password="new", uuid=entry["uuid"])
+    [header] = card.list_headers()
+    assert header.meta == LabelMeta("Work mail", "bob", "mail.example.com")
