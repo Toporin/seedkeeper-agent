@@ -1,6 +1,6 @@
 """Site matching between the URL reported by the browser and card entries.
 
-Rules (see the architecture document, "Site matching in the Agent"):
+Rules:
 1. Scheme: an https page never gets an http entry automatically; on an http page
    every match is manual-only.
 2. Host: exact host ranks first; an entry for example.com also matches

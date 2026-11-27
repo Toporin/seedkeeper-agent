@@ -15,9 +15,6 @@ browser extension ──native messaging──▶ shim ──local socket──�
   `get-logins` returns entries **without passwords**, and a new `get-credential` action returns one password after
   the agent re-checks the site. Passkeys, groups, TOTP and Auto-Type are not supported.
 
-The design and the threat model are in *Seedkeeper Password Manager Extension — Feasibility & Architecture* (in the
-seedkeeper-browser repository).
-
 ## Install for development (Linux, macOS)
 
 Requirements: Python 3.10+, `pcscd` running (Linux), a PC/SC reader.

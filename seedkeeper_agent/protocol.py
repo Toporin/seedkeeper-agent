@@ -1,6 +1,6 @@
 """keepassxc-protocol subset spoken with the extension.
 
-Changes from KeePassXC (see the architecture document):
+Changes from KeePassXC:
 - get-logins returns entries without passwords (uuid = secret ID).
 - get-credential (new) returns one password, after the agent re-checks the match.
 - get-databasehash returns SHA-256 of the card's authentikey.
