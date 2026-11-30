@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 from . import matching
-from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent, PinBlocked,
+from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent, CardReset, PinBlocked,
                    WrongPin)
 from .config import Config
 from .constants import SECRET_TYPE_PASSWORD, ErrorCode
@@ -91,6 +91,7 @@ class Session:
         self._last_activity = clock()
         self._export_times = collections.deque()
         self._last_export = -1e9
+        self._burst_notified = False
         self._clients = 0
         self._no_clients_since: Optional[float] = None
         self.listeners: List[Callable[[str], None]] = []
@@ -150,6 +151,12 @@ class Session:
         if isinstance(exc, CardNotPresent):
             self.lock("card removed")
             return AgentError(ErrorCode.DATABASE_NOT_OPENED, "Card removed")
+        if isinstance(exc, CardReset):
+            # The reset logged the PIN out on the card: ask for it again right away
+            self.lock("card reset by another program")
+            self.request_unlock("Card reset by another program", force=True)
+            return AgentError(ErrorCode.DATABASE_NOT_OPENED,
+                              "The card was reset by another program (e.g. Satochip-Utils): enter the PIN again")
         if isinstance(exc, CardLocked):
             self.lock("card session reset (another program may be using the card)")
             return AgentError(ErrorCode.DATABASE_NOT_OPENED, "Card busy or locked: enter the PIN again")
@@ -231,6 +238,10 @@ class Session:
                 except (CardError, AgentError) as exc:
                     self.ui.notify("Cannot unlock the card", str(exc))
                     return
+                except Exception as exc:  # never let the PIN prompt thread die silently
+                    logger.exception("unlock failed")
+                    self.ui.notify("Cannot unlock the card", str(exc))
+                    return
         finally:
             self._last_prompt = self._clock()
             self._unlocking.release()
@@ -291,16 +302,20 @@ class Session:
         while self._export_times and now - self._export_times[0] > window:
             self._export_times.popleft()
         if len(self._export_times) >= settings["export_burst_limit"]:
-            audit.warning("export burst limit reached: %d exports in %ds", len(self._export_times), window)
-            self.ui.notify("Unusual activity",
-                           f"{len(self._export_times)} passwords were requested in the last "
-                           f"{window // 60} minutes. Further requests are refused for now.")
-            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Too many password requests")
+            wait_minutes = max(1, round((window - (now - self._export_times[0])) / 60))
+            message = (f"{len(self._export_times)} passwords were exported from the card in the last "
+                       f"{max(1, window // 60)} minutes. Further requests are refused for about "
+                       f"{wait_minutes} minute{'s' if wait_minutes > 1 else ''}.")
+            if not self._burst_notified:  # once per burst, not on every refused request
+                self._burst_notified = True
+                audit.warning("export burst limit reached: %d exports in %ds", len(self._export_times), window)
+                self.ui.notify("Too many password requests", message)
+            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, f"Too many password requests: {message}")
+        self._burst_notified = False
         wait = settings["export_min_interval_seconds"] - (now - self._last_export)
         if wait > 0:
             self._sleep(wait)
         self._last_export = self._clock()
-        self._export_times.append(self._last_export)
 
     def get_credential(self, sid: int, url: str, submit_url: Optional[str], manual: bool,
                        requester: str) -> Credential:
@@ -336,6 +351,9 @@ class Session:
                 exported = self.card.export_secret(sid)
         except CardError as exc:
             raise self._handle_card_failure(exc) from exc
+        # Only exports that reached the card count towards the burst limit: failed attempts
+        # (card locked, reset, removed) export nothing.
+        self._export_times.append(self._last_export)
         self.touch()
 
         # The exported header is covered by the card's signature with the data: check that the

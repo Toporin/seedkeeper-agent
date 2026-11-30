@@ -159,9 +159,49 @@ def test_rate_limit(unlocked, card, clock):
     for _ in range(3):
         unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
     assert clock.now - start >= 2  # at least 1 s between exports
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert "Too many password requests" in exc.value.message and "minute" in exc.value.message
     with pytest.raises(AgentError):
         unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
-    assert unlocked.ui.notifications
+    # one notification per burst, not one per refused request
+    assert [t for t, _ in unlocked.ui.notifications] == ["Too many password requests"]
+
+    clock.now += 301  # the burst window has passed
+    unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+
+
+def test_failed_exports_do_not_count_towards_the_burst_limit(unlocked, card, monkeypatch):
+    # Reported: 30 exports failing with "card was reset" tripped the burst limit
+    from seedkeeper_agent.card import CardError
+    sid = add(card)
+    relock(unlocked, card)
+    unlocked.config.settings["export_burst_limit"] = 3
+    real_export = card.export_secret
+
+    def failing_export(sid):
+        raise CardError("transient failure")
+    monkeypatch.setattr(card, "export_secret", failing_export)
+    for _ in range(5):
+        with pytest.raises(AgentError):
+            unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    monkeypatch.setattr(card, "export_secret", real_export)
+    assert unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t").password == "pw"
+    assert unlocked.ui.notifications == []
+
+
+def test_card_reset_by_another_program_locks_and_asks_for_the_pin(unlocked, card, ui):
+    # Reported: after Satochip-Utils opened the card, every fill failed with "Card was reset"
+    sid = add(card)
+    relock(unlocked, card)
+    card.reset_by_other_program()
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t")
+    assert exc.value.code == ErrorCode.DATABASE_NOT_OPENED
+    assert "reset by another program" in exc.value.message
+    assert wait_until(lambda: unlocked.unlocked)  # PIN prompt opened (scripted UI answers it)
+    assert ui.pin_requests[-1][0] == "Card reset by another program"
+    assert unlocked.get_credential(sid, "https://example.org/", None, manual=False, requester="t").password == "pw"
 
 
 def test_card_session_reset_locks(unlocked, card):

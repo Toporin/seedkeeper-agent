@@ -93,7 +93,7 @@ Settings (edit `config.json`, restart the agent):
 | `prompt_pin_on_card_insert` | true | open the PIN window when a card is inserted |
 | `lock_when_browsers_closed` | true | lock when no browser is connected for `browsers_closed_grace_seconds` (10) |
 | `export_min_interval_seconds` | 1.0 | minimum delay between two password exports |
-| `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many exports |
+| `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many successful exports |
 | `password_generator_length` | 24 | `generate-password` |
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
 
@@ -126,7 +126,8 @@ tests/seedkeeper-agent.spec.ts --project=chromium` (Node 20+).
   PC/SC start-up. The mock card stands in for it in all tests.
 - Windows: named pipe uses the default ACL (should be restricted to the current user), shim pipe I/O and
   registry install are untested.
-- Lock on screen lock; checking the calling process on Windows/macOS; "card busy" hand-over to Satochip-Utils
-  (the agent locks when another program resets the card session, but does not release the reader when idle).
+- Lock on screen lock; checking the calling process on Windows/macOS; "card busy" hand-over to Satochip-Utils.
+  When another program resets the card, the agent reconnects without resetting it again, locks and asks for the
+  PIN; it does not release the reader when idle.
 - Packaging (PyInstaller, MSI, notarised PKG, .deb/.rpm/AppImage) and store extension IDs.
 - jCardSim-based tests against the real applet.

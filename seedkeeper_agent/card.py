@@ -32,6 +32,12 @@ class CardLocked(CardError):
     """PIN required (e.g. another program selected the applet and reset the session)."""
 
 
+class CardReset(CardLocked):
+    """Another program reset the card (PC/SC 'card was reset'), e.g. Satochip-Utils opening
+    it. The backend has reconnected and selected the applet again, but the PIN must be
+    verified again."""
+
+
 class WrongPin(CardError):
     def __init__(self, tries_left: int):
         super().__init__(f"Wrong PIN, {tries_left} tries left")
@@ -131,6 +137,7 @@ class MockCard(CardBackend):
         self._next_sid = 1
         self._authentikey = os.urandom(65)
         self.export_count = 0
+        self._reset_pending = False
         self._load()
 
     # test helpers
@@ -145,6 +152,12 @@ class MockCard(CardBackend):
         """Replace the data but keep the header (and its fingerprint)."""
         header, _ = self._secrets[sid]
         self._secrets[sid] = (header, data)
+
+    def reset_by_other_program(self) -> None:
+        """Like Satochip-Utils resetting the card: the session (PIN) is lost and the next
+        command reports CardReset, as PysatochipCard does after reconnecting."""
+        self._unlocked = False
+        self._reset_pending = True
 
     def relabel(self, sid: int, label: bytes) -> None:
         """Change the label of a secret, as another tool could between index and export."""
@@ -182,6 +195,9 @@ class MockCard(CardBackend):
     def _require_unlocked(self):
         if not self._present:
             raise CardNotPresent("no card")
+        if self._reset_pending:
+            self._reset_pending = False
+            raise CardReset("card was reset by another program")
         if not self._unlocked:
             raise CardLocked("PIN required")
 
@@ -194,6 +210,7 @@ class MockCard(CardBackend):
     def verify_pin(self, pin: str) -> None:
         if not self._present:
             raise CardNotPresent("no card")
+        self._reset_pending = False  # the real backend reconnects and retries the PIN
         if self._tries == 0:
             raise PinBlocked("PIN blocked")
         if pin != self._pin:
@@ -239,6 +256,20 @@ class MockCard(CardBackend):
         removed = self._secrets.pop(sid, None) is not None
         self._save()
         return removed
+
+
+def _is_card_reset(exc: Exception) -> bool:
+    """PC/SC SCARD_W_RESET_CARD (0x80100068): another program reset the card."""
+    try:
+        from smartcard.Exceptions import CardConnectionException
+        from smartcard.scard import SCARD_W_RESET_CARD
+    except ImportError:
+        return False
+    if not isinstance(exc, CardConnectionException):
+        return False
+    hresult = getattr(exc, "hresult", None)
+    return (hresult is not None and (hresult & 0xFFFFFFFF) == (SCARD_W_RESET_CARD & 0xFFFFFFFF)) \
+        or "was reset" in str(exc)
 
 
 class _ConnectorEvents:
@@ -311,7 +342,13 @@ class PysatochipCard(CardBackend):
             if not self.is_present():
                 raise CardNotPresent("no card")
             try:
-                self._cc.card_verify_PIN_simple(pin)
+                try:
+                    self._cc.card_verify_PIN_simple(pin)
+                except Exception as exc:
+                    if not _is_card_reset(exc):
+                        raise
+                    self._recover_after_reset()  # raises CardNotPresent if that fails
+                    self._cc.card_verify_PIN_simple(pin)
             except m.WrongPinError as exc:
                 raise WrongPin(getattr(exc, "pin_left", -1)) from exc
             except m.PinBlockedError as exc:
@@ -320,6 +357,10 @@ class PysatochipCard(CardBackend):
                 raise CardNotPresent(str(exc)) from exc
             except m.CardSetupNotDoneError as exc:
                 raise CardError("Card setup not done: initialise it with Satochip-Utils") from exc
+            except CardError:
+                raise
+            except Exception as exc:  # PC/SC failure, unexpected status word...
+                raise CardError(f"Cannot verify the PIN: {exc}") from exc
             finally:
                 # pysatochip caches the PIN to replay it; the agent re-prompts instead.
                 self._cc.set_pin(0, None)
@@ -343,6 +384,8 @@ class PysatochipCard(CardBackend):
             raise CardNotPresent("no card")
         try:
             return fn(*args)
+        except CardError:
+            raise
         except m.CardNotPresentError as exc:
             raise CardNotPresent(str(exc)) from exc
         except m.PinRequiredError as exc:
@@ -359,6 +402,29 @@ class PysatochipCard(CardBackend):
             raise CardError(str(exc)) from exc
         except ValueError as exc:  # e.g. malformed structured label refused before import
             raise CardError(str(exc)) from exc
+        except Exception as exc:
+            if _is_card_reset(exc):
+                self._recover_after_reset()
+                raise CardReset("card was reset by another program") from exc
+            from smartcard.Exceptions import SmartcardException
+            if isinstance(exc, SmartcardException):  # e.g. card removed during the command
+                raise CardNotPresent(str(exc)) from exc
+            raise
+
+    def _recover_after_reset(self) -> None:
+        """Reconnect after another program reset the card, without resetting it again (that
+        would break the other program's session too), and select the applet. The PIN and
+        the secure channel are lost; the secure channel is rebuilt on the next command."""
+        from smartcard.scard import SCARD_LEAVE_CARD
+        logger.warning("card was reset by another program: reconnecting")
+        self._card_id = None
+        try:
+            self._cc.cardservice.connection.reconnect(disposition=SCARD_LEAVE_CARD)
+            self._cc.card_select()  # also drops the old secure channel
+            self._cc.card_get_status()
+        except Exception as exc:
+            self._ready = False
+            raise CardNotPresent(f"cannot reconnect to the card after a reset: {exc}") from exc
 
     def card_id(self) -> str:
         with self._lock:

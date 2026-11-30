@@ -1,5 +1,7 @@
 """PysatochipCard against a fake pysatochip CardConnector (no reader needed)."""
 
+import pytest
+
 import pysatochip.CardConnector as cc_module
 
 from seedkeeper_agent.card import PysatochipCard
@@ -102,3 +104,87 @@ def test_headers_exports_and_imports_go_through_pysatochip_formats(monkeypatch):
     assert header.meta == meta
     exported = card.export_secret(sid)
     assert exported.header.meta == meta and exported.data == encode_password("pw") and exported.fingerprint == fp
+
+
+class ResettableConnector(FakeConnector):
+    """Plays a card that another program resets: the next transmit fails with
+    SCARD_W_RESET_CARD, as pyscard reported it in the field."""
+
+    def __init__(self, client=None, card_filter=None):
+        super().__init__(client, card_filter)
+        self.reset_pending = False
+        self.reconnect_fails = False
+        self.calls = []
+        connector = self
+
+        class Connection:
+            def reconnect(self, protocol=None, mode=None, disposition=None):
+                connector.calls.append(("reconnect", disposition))
+                if connector.reconnect_fails:
+                    from smartcard.Exceptions import CardConnectionException
+                    raise CardConnectionException("Card not connected")
+                connector.reset_pending = False
+
+        class Service:
+            connection = Connection()
+        self.service = Service()
+
+    def insert(self, select_ok=True):
+        super().insert(select_ok)
+        self.cardservice = self.service
+
+    def _transmit(self, name):
+        self.calls.append(name)
+        if self.reset_pending:
+            from smartcard.Exceptions import CardConnectionException
+            from smartcard.scard import SCARD_W_RESET_CARD
+            raise CardConnectionException("Failed to transmit with protocol T1. Card was reset.",
+                                          hresult=SCARD_W_RESET_CARD)
+
+    def seedkeeper_list_secret_headers(self):
+        self._transmit("list")
+        return []
+
+    def card_verify_PIN_simple(self, pin):
+        self._transmit("verify")
+
+    def card_select(self):
+        self.calls.append("select")
+
+    def card_get_status(self):
+        self.calls.append("status")
+
+
+def make_resettable(monkeypatch):
+    monkeypatch.setattr(cc_module, "CardConnector", ResettableConnector)
+    card = PysatochipCard()
+    card._cc.insert()
+    return card, card._cc
+
+
+def test_card_reset_reconnects_without_resetting_again(monkeypatch):
+    from smartcard.scard import SCARD_LEAVE_CARD
+    from seedkeeper_agent.card import CardReset
+    card, cc = make_resettable(monkeypatch)
+    cc.reset_pending = True
+    with pytest.raises(CardReset):
+        card.list_headers()
+    assert cc.calls == ["list", ("reconnect", SCARD_LEAVE_CARD), "select", "status"]
+    cc.calls.clear()
+    assert card.list_headers() == [] and cc.calls == ["list"]  # works again (after a new PIN)
+
+
+def test_pin_verify_interrupted_by_a_reset_is_retried(monkeypatch):
+    card, cc = make_resettable(monkeypatch)
+    cc.reset_pending = True
+    card.verify_pin("1234")
+    assert cc.calls[0] == "verify" and cc.calls[-1] == "verify" and "select" in cc.calls
+
+
+def test_failed_reconnect_after_reset_means_no_card(monkeypatch):
+    from seedkeeper_agent.card import CardNotPresent
+    card, cc = make_resettable(monkeypatch)
+    cc.reset_pending = cc.reconnect_fails = True
+    with pytest.raises(CardNotPresent):
+        card.list_headers()
+    assert not card.is_present()  # until pysatochip sees the card selected again
