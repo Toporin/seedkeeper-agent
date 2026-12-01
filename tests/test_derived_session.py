@@ -262,3 +262,61 @@ def test_sync_merges_and_publishes(unlocked, card, ui, monkeypatch):
     remote.clear()
     unlocked.sync_store(fp, store_key, sync_key, unlocked._generation - 1)
     assert published == []
+
+
+def test_list_derived_accounts(unlocked, card, ui):
+    assert unlocked.list_derived_accounts() == []  # no master password on the card yet
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    ui.generator = derived(login="bob", ptype=0, length=24)
+    unlocked.save_login("https://b.org/", "bob", unlocked.generate_password("https://b.org/", "bob", "t"), None, "t")
+
+    relock(unlocked)  # entries come back from the encrypted file
+    exports = card.export_count
+    [group] = unlocked.list_derived_accounts()
+    assert group.fingerprint == masters(card)[0].fingerprint and group.label == DEDICATED_LABEL and not group.error
+    assert group.entries == [DerivedEntry("b.org", "bob", 0, 0, 24), DerivedEntry("example.com", "alice", 0, 15, 16)]
+    assert card.export_count == exports  # no password exported or derived for the list
+
+    unlocked.show_derived_accounts()
+    assert ui.shown_accounts[-1] == [group]
+
+
+def test_list_derived_accounts_of_several_master_passwords(unlocked, card):
+    sid, fp = card.generate_master_password("my own", b"", 64, 0x01)
+    _, data = card._secrets[sid]
+    store = derived_store.DerivedStore(fp)
+    store.put(DerivedEntry("example.com", "carol", 4, 3, 10))
+    key = derivation.hmac_derive(data[1:], derivation.STORE_KEY_SALT)[:32]
+    derived_store.save_file(derived_store.store_path(unlocked.config.path.parent, fp), store, key)
+    card.generate_master_password(DEDICATED_LABEL, b"", 64, 0x01)  # nothing saved for it yet
+    relock(unlocked)
+    groups = {g.label: g for g in unlocked.list_derived_accounts()}
+    assert groups["my own"].entries == [DerivedEntry("example.com", "carol", 4, 3, 10)]
+    assert groups[DEDICATED_LABEL].entries == [] and not groups[DEDICATED_LABEL].error
+
+
+def test_list_derived_accounts_reports_unreadable_file(unlocked, card, ui):
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    path = derived_store.store_path(unlocked.config.path.parent, masters(card)[0].fingerprint)
+    path.write_bytes(path.read_bytes()[:-1] + b"\x00")
+    relock(unlocked)
+    [group] = unlocked.list_derived_accounts()
+    assert group.entries == [] and "cannot be read" in group.error
+
+
+def test_list_derived_accounts_needs_the_card_unlocked(unlocked, ui):
+    unlocked.lock("test")
+    with pytest.raises(AgentError):
+        unlocked.list_derived_accounts()
+    unlocked.show_derived_accounts()
+    assert ui.notifications[-1] == ("Derived password accounts", "Unlock the card first.")
+    assert ui.shown_accounts == []
+
+
+def test_describe_type():
+    assert derivation.describe_type(15) == "a-z A-Z 0-9 symbols"
+    assert derivation.describe_type(5) == "a-z 0-9"
+    assert derivation.describe_type(0) == "BIP39 mnemonic"
+    assert derivation.describe_length(0, 12) == "12 words" and derivation.describe_length(7, 20) == "20 characters"

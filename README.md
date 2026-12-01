@@ -87,7 +87,8 @@ but not the content or the master password fingerprint.
 When the extension's password generator is used on a site, the agent asks for a random or a derived password; when
 that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
 master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
-and filled like the others. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
+and filled like the others. The tray menu's **List derived password accounts** shows, for each master password on the
+unlocked card, the saved domains and logins with their length, counter and character sets (never the passwords). Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
 
 ## Files
 

@@ -44,6 +44,20 @@ def default_length(ptype: int) -> int:
     return DEFAULT_BIP39_WORDS if ptype == TYPE_BIP39 else DEFAULT_PASSWORD_LENGTH
 
 
+SET_NAMES = {LOWERCASE: "a-z", UPPERCASE: "A-Z", DIGITS: "0-9", SYMBOLS: "symbols"}
+
+
+def describe_type(ptype: int) -> str:
+    """'BIP39 mnemonic', or the enabled character sets, e.g. 'a-z A-Z 0-9 symbols'."""
+    if ptype == TYPE_BIP39:
+        return "BIP39 mnemonic"
+    return " ".join(name for bit, name in SET_NAMES.items() if ptype & bit)
+
+
+def describe_length(ptype: int, length: int) -> str:
+    return f"{length} words" if ptype == TYPE_BIP39 else f"{length} characters"
+
+
 @dataclass(frozen=True)
 class DerivationParams:
     """What, with the master password, determines one derived password."""

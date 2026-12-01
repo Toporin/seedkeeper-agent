@@ -30,7 +30,7 @@ from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, 
 from .derived_store import DerivedEntry, StoreError
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
-from .ui import GeneratorRequest, UserInterface
+from .ui import DerivedAccounts, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
 audit = logging.getLogger("seedkeeper_agent.audit")
@@ -454,6 +454,42 @@ class Session:
         audit.info("derived password generated for %s (master %s, counter %d), requested by %s", domain,
                    master.fingerprint, entry.counter, requester)
         return password
+
+    def list_derived_accounts(self) -> List[DerivedAccounts]:
+        """Derived passwords saved for each master password on the card that has some (from the
+        open store, or its encrypted file). Raises AgentError if the card is locked."""
+        self.card_id()
+        groups = []
+        for fp in self.derived.fingerprints_in_use():
+            master = self.derived.masters[fp]
+            group = DerivedAccounts(fp, master.label, [])
+            if fp not in self.derived.stores and not self.derived.has_file(fp):
+                groups.append(group)  # dedicated master password with nothing saved yet
+                continue
+            try:
+                if not master.derivable:
+                    raise AgentError(ErrorCode.UNKNOWN_ERROR, "Its export rights do not allow derivation.")
+                store = self._open_store(fp)
+                with self.derived.lock:
+                    group.entries = sorted(store.entries(), key=lambda e: (e.domain, e.login))
+            except CardError as exc:
+                raise self._handle_card_failure(exc) from exc
+            except AgentError as exc:
+                group.error = exc.message
+            groups.append(group)
+        self.touch()
+        return groups
+
+    def show_derived_accounts(self) -> None:
+        """Tray menu: show the derived password accounts, or why they cannot be listed."""
+        try:
+            groups = self.list_derived_accounts()
+        except AgentError as exc:
+            message = "Unlock the card first." if exc.code == ErrorCode.DATABASE_NOT_OPENED else exc.message
+            self.ui.notify("Derived password accounts", message)
+            return
+        audit.info("derived password accounts listed from the tray (%d)", sum(len(g.entries) for g in groups))
+        self.ui.show_derived_accounts(groups)
 
     def _find_pending(self, domain: str, login: str, password: str) -> Optional[PendingDerived]:
         now = self._clock()

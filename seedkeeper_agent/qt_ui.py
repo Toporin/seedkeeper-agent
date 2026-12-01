@@ -10,10 +10,12 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QRadioButton,
-                               QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
+                               QMessageBox, QRadioButton, QSpinBox, QSystemTrayIcon, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
+from .derivation import describe_length, describe_type
 from .ui import GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
@@ -199,6 +201,57 @@ class GeneratorDialog(QDialog):
                                length=int(self.words.currentText()) if bip39 else self.length.value())
 
 
+class DerivedAccountsDialog(QDialog):
+    """Derived passwords saved for each master password on the card (no password shown)."""
+
+    COLUMNS = ("Domain", "Login", "Length", "Counter", "Character sets")
+
+    def __init__(self, groups):
+        super().__init__()
+        self.setWindowTitle("Seedkeeper - Derived password accounts")
+        self.resize(760, 420)
+        layout = QVBoxLayout(self)
+        self.tables = []
+        if not groups:
+            layout.addWidget(QLabel("There is no master password on the card yet. It is created the first time "
+                                    "you choose a derived password in the password generator."))
+        for group in groups:
+            title = f"<b>Master password {_escape(group.fingerprint)}</b>"
+            if group.label:
+                title += f" ({_escape(group.label)})"
+            title += f": {len(group.entries)} account{'s' if len(group.entries) != 1 else ''}"
+            layout.addWidget(QLabel(title))
+            if group.error:
+                error = QLabel(_escape(group.error))
+                error.setWordWrap(True)
+                error.setStyleSheet("color: #c62828")
+                layout.addWidget(error)
+                continue
+            if not group.entries:
+                layout.addWidget(QLabel("No derived password saved yet."))
+                continue
+            table = QTableWidget(len(group.entries), len(self.COLUMNS))
+            table.setHorizontalHeaderLabels(self.COLUMNS)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.verticalHeader().setVisible(False)
+            for row, e in enumerate(group.entries):
+                values = (e.domain, e.login, describe_length(e.ptype, e.length), e.counter, describe_type(e.ptype))
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem()
+                    item.setData(Qt.DisplayRole, value)  # counters sort as numbers
+                    table.setItem(row, col, item)
+            table.setSortingEnabled(True)
+            table.sortItems(0, Qt.AscendingOrder)  # enabling sorting alone sorts by domain descending
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.horizontalHeader().setStretchLastSection(True)
+            layout.addWidget(table)
+            self.tables.append(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -210,6 +263,7 @@ class QtUserInterface(UserInterface):
         self.tray = None
         self.on_lock: Optional[Callable[[], None]] = None
         self.on_unlock: Optional[Callable[[], None]] = None
+        self.on_list_derived: Optional[Callable[[], None]] = None
         self.on_quit: Optional[Callable[[], None]] = None
 
     def setup_tray(self):
@@ -223,7 +277,8 @@ class QtUserInterface(UserInterface):
         self._status_action.setEnabled(False)
         menu.addAction(self._status_action)
         menu.addSeparator()
-        for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock")):
+        for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock"),
+                           ("List derived password accounts", "on_list_derived")):
             action = QAction(text, menu)
             action.triggered.connect(lambda checked=False, a=attr: self._callback(a))
             menu.addAction(action)
@@ -296,6 +351,14 @@ class QtUserInterface(UserInterface):
             dialog.activateWindow()
             return dialog.choice() if dialog.exec() == QDialog.Accepted else None
         return self._call(show)
+
+    def show_derived_accounts(self, groups):
+        def show():
+            dialog = DerivedAccountsDialog(groups)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
 
     def ask_text(self, title, text, default=""):
         def show():

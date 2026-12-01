@@ -108,6 +108,7 @@ def cmd_run(args) -> int:
 
     ui.on_lock = lambda: background(lambda: session.lock("locked from the tray"))
     ui.on_unlock = lambda: session.request_unlock("Seedkeeper Agent", force=True)
+    ui.on_list_derived = lambda: background(session.show_derived_accounts)
     ui.on_quit = app.quit
     ui.setup_tray()
     try:

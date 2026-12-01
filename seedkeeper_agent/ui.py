@@ -30,6 +30,15 @@ class GeneratorRequest:
 
 
 @dataclass
+class DerivedAccounts:
+    """Derived passwords saved for one master password on the card (list in the tray menu)."""
+    fingerprint: str
+    label: str
+    entries: list  # DerivedEntry, sorted by domain and login
+    error: str = ""  # e.g. the file cannot be read
+
+
+@dataclass
 class GeneratorChoice:
     derived: bool  # False: a random password, stored on the card if saved
     login: str = ""
@@ -75,6 +84,17 @@ class UserInterface:
     def ask_generator(self, request: GeneratorRequest) -> Optional[GeneratorChoice]:
         """Random or derived password, and the derivation parameters. None if cancelled."""
         return GeneratorChoice(derived=False)
+
+    def show_derived_accounts(self, groups: List[DerivedAccounts]) -> None:
+        """Show the derived password accounts (no password)."""
+        from .derivation import describe_length, describe_type
+        for group in groups:
+            logger.info("master password %s%s: %d derived accounts%s", group.fingerprint,
+                        f" ({group.label})" if group.label else "", len(group.entries),
+                        f" - {group.error}" if group.error else "")
+            for e in group.entries:
+                logger.info("  %s  %s  counter %d  %s  %s", e.domain, e.login or "(no login)", e.counter,
+                            describe_type(e.ptype), describe_length(e.ptype, e.length))
 
     def notify(self, title: str, text: str) -> None:
         logger.info("%s: %s", title, text)
@@ -244,6 +264,7 @@ class ScriptedUserInterface(UserInterface):
         # answer to ask_generator(); None: a random password
         self.generator: Optional[Callable[[GeneratorRequest], Optional[GeneratorChoice]]] = None
         self.generator_requests: List[GeneratorRequest] = []
+        self.shown_accounts: List[List[DerivedAccounts]] = []
         self.choices = []
         self.pin_requests = []
         self.confirmations = []
@@ -270,6 +291,9 @@ class ScriptedUserInterface(UserInterface):
         if self.generator is None:
             return GeneratorChoice(derived=False)
         return self.generator(request)
+
+    def show_derived_accounts(self, groups):
+        self.shown_accounts.append(groups)
 
     def notify(self, title, text):
         self.notifications.append((title, text))
