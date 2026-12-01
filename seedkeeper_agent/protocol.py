@@ -25,6 +25,7 @@ from nacl.public import Box, PrivateKey, PublicKey
 
 from . import __version__
 from .constants import ERROR_MESSAGES, ErrorCode
+from .derived_index import is_entry_id
 from .session import AgentError, Session
 
 logger = logging.getLogger(__name__)
@@ -199,8 +200,11 @@ class ProtocolHandler:
         return value
 
     @staticmethod
-    def _sid(message: dict) -> int:
+    def _sid(message: dict):
+        """Secret ID (int) of a card entry, or id (str, "d-...") of a derived entry."""
         value = message.get("uuid", message.get("sid"))
+        if is_entry_id(value):
+            return value
         try:
             return int(value)
         except (TypeError, ValueError):
@@ -284,8 +288,17 @@ class ProtocolHandler:
         return {"action": "lock-database"}
 
     def _do_generate_password(self, message, request, browser):
-        length = int(self.session.config.settings["password_generator_length"])
-        return {"password": generate_password(length)}
+        # Seedkeeper: with the page url (and the login typed so far), the agent offers a
+        # password derived from the master password on the card, which needs the association.
+        url = message.get("url")
+        password = None
+        if isinstance(url, str) and url and self.session.unlocked:
+            self._require_association(message)
+            login = message.get("login")
+            password = self.session.generate_password(url, login if isinstance(login, str) else "", browser)
+        if password is None:
+            password = generate_password(int(self.session.config.settings["password_generator_length"]))
+        return {"password": password}
 
 
 def generate_password(length: int = 24) -> str:

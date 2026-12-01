@@ -10,9 +10,46 @@ import logging
 import os
 import select
 import threading
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class GeneratorRequest:
+    """Shown when the browser asks for a new password on a site (generate-password)."""
+    requester: str
+    domain: str
+    login: str
+    counter: int  # the next counter if a derived password is already saved for this login
+    ptype: int  # 0: BIP39 mnemonic; 1-15: mask of lowercase (1), uppercase (2), digits (4), symbols (8)
+    length: int  # characters, or words for BIP39
+    existing: bool  # a derived password is already saved for this domain and login
+    master_exists: bool  # False: choosing a derived password creates the master password on the card
+
+
+@dataclass
+class GeneratorChoice:
+    derived: bool  # False: a random password, stored on the card if saved
+    login: str = ""
+    counter: int = 0
+    ptype: int = 15
+    length: int = 16
+
+
+def parse_charset_mask(text: str) -> int:
+    """'luds' (any order) or a number 1-15."""
+    text = text.strip().lower()
+    if text.isdigit():
+        return int(text)
+    bits = {"l": 1, "u": 2, "d": 4, "s": 8}
+    if not text or any(c not in bits for c in text):
+        raise ValueError("use letters l, u, d, s")
+    mask = 0
+    for c in text:
+        mask |= bits[c]
+    return mask
 
 
 class UserInterface:
@@ -29,6 +66,15 @@ class UserInterface:
 
     def ask_text(self, title: str, text: str, default: str = "") -> Optional[str]:
         raise NotImplementedError
+
+    def choose(self, title: str, text: str, options: List[str]) -> Optional[int]:
+        """Index of the chosen option (the first one is the default), or None if cancelled."""
+        accepted, _ = self.confirm(title, f"{text}\n{options[0]}")
+        return 0 if accepted else None
+
+    def ask_generator(self, request: GeneratorRequest) -> Optional[GeneratorChoice]:
+        """Random or derived password, and the derivation parameters. None if cancelled."""
+        return GeneratorChoice(derived=False)
 
     def notify(self, title: str, text: str) -> None:
         logger.info("%s: %s", title, text)
@@ -132,6 +178,50 @@ class TerminalUserInterface(UserInterface):
                 return None
             return answer.strip() or default
 
+    def choose(self, title, text, options):
+        with self._lock:
+            lines = "\n".join(f"  {i + 1}. {option}" for i, option in enumerate(options))
+            answer = self._input(f"[Seedkeeper] {title}\n{text}\n{lines}\nChoice [1, empty to cancel]: ")
+            if answer is None or not answer.strip():
+                return None
+            try:
+                index = int(answer) - 1
+            except ValueError:
+                return None
+            return index if 0 <= index < len(options) else None
+
+    def ask_generator(self, request):
+        if self._tty is None:
+            return GeneratorChoice(derived=False)  # no terminal: a random password, as before
+        with self._lock:
+            answer = self._input(f"[Seedkeeper] {request.requester} asks for a new password for {request.domain}.\n"
+                                 "Password: [r]andom, or [d]erived from the master password? [d] ")
+            if answer is None or answer.strip().lower() in ("c", "cancel"):
+                return None
+            if answer.strip().lower() in ("r", "random"):
+                return GeneratorChoice(derived=False)
+            if not request.master_exists:
+                self._tty.write("A master password will be created on the card.\n")
+            login = self._input(f"Login [{request.login}]: ")
+            counter = self._input(f"Counter [{request.counter}]: ")
+            ptype = self._input(f"Type: 0 = BIP39 mnemonic, or character sets l(ower) u(pper) d(igits) "
+                                f"s(ymbols), e.g. luds [{request.ptype}]: ")
+            if None in (login, counter, ptype):
+                return None
+            try:
+                ptype_value = parse_charset_mask(ptype) if ptype.strip() else request.ptype
+                default_length = request.length if ptype_value == request.ptype else (12 if ptype_value == 0 else 16)
+                length = self._input(f"{'Words (12, 18, 24)' if ptype_value == 0 else 'Length (4-64)'} "
+                                     f"[{default_length}]: ")
+                if length is None:
+                    return None
+                return GeneratorChoice(derived=True, login=login.strip() or request.login,
+                                       counter=int(counter) if counter.strip() else request.counter,
+                                       ptype=ptype_value, length=int(length) if length.strip() else default_length)
+            except ValueError as exc:
+                self._tty.write(f"Invalid value: {exc}\n")
+                return None
+
     def notify(self, title, text):
         super().notify(title, text)
         if self._tty is not None:
@@ -150,6 +240,11 @@ class ScriptedUserInterface(UserInterface):
         self.pin = pin
         self.accept = accept
         self.remember = remember
+        self.choice: Optional[int] = 0  # answer to choose()
+        # answer to ask_generator(); None: a random password
+        self.generator: Optional[Callable[[GeneratorRequest], Optional[GeneratorChoice]]] = None
+        self.generator_requests: List[GeneratorRequest] = []
+        self.choices = []
         self.pin_requests = []
         self.confirmations = []
         self.notifications = []
@@ -165,6 +260,16 @@ class ScriptedUserInterface(UserInterface):
 
     def ask_text(self, title, text, default=""):
         return default if self.accept else None
+
+    def choose(self, title, text, options):
+        self.choices.append((title, text, list(options)))
+        return self.choice
+
+    def ask_generator(self, request):
+        self.generator_requests.append(request)
+        if self.generator is None:
+            return GeneratorChoice(derived=False)
+        return self.generator(request)
 
     def notify(self, title, text):
         self.notifications.append((title, text))

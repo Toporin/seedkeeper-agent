@@ -5,23 +5,32 @@ Password secrets with subtype 0x01, whose label holds descriptor, login and url 
 secret_format.py), so no password is exported to build it. It lives only in this
 process and is never sent to the extension: get-logins returns matching entries
 without passwords, and get-credential re-checks the match and exports a single secret.
+
+Derived passwords (see specification-password-derivation.md) are listed next to the card
+entries: their parameters come from the encrypted store of each master password in use
+(derived_index.py), and their password is derived by the card when it is filled.
 """
 
 import collections
+import hashlib
+import hmac
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Union
 
-from . import matching
+from . import derivation, derived_store, matching, nostr_sync
 from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent, CardReset, PinBlocked,
                    WrongPin)
 from .config import Config
-from .constants import SECRET_TYPE_PASSWORD, ErrorCode
+from .constants import EXPORT_ALLOWED, SECRET_TYPE_PASSWORD, ErrorCode
+from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, MasterPassword, entry_id
+from .derived_store import DerivedEntry, StoreError
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
-from .ui import UserInterface
+from .ui import GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
 audit = logging.getLogger("seedkeeper_agent.audit")
@@ -34,6 +43,7 @@ EVENT_LOCKED = "database-locked"
 EVENT_UNLOCKED = "database-unlocked"
 
 UNLOCK_PROMPT_DEBOUNCE_SECONDS = 3.0
+PENDING_DERIVED_LIFETIME = 30 * 60  # a generated derived password can be saved for this long
 
 
 class AgentError(Exception):
@@ -72,6 +82,20 @@ class Credential:
     password: str
 
 
+@dataclass
+class PendingDerived:
+    """A derived password given to the browser by generate-password, not saved yet."""
+    time: float
+    fingerprint: str
+    entry: DerivedEntry
+    digest: bytes  # SHA-256 of the password
+
+
+def _derived_name(entry: DerivedEntry) -> str:
+    parsed = matching.parse_url(entry.domain)
+    return (matching.display_host(parsed.host) if parsed else entry.domain) + " (derived)"
+
+
 class Session:
     def __init__(self, card: CardBackend, config: Config, ui: UserInterface,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
@@ -95,6 +119,9 @@ class Session:
         self._clients = 0
         self._no_clients_since: Optional[float] = None
         self.listeners: List[Callable[[str], None]] = []
+        self.derived = DerivedIndex(config.path.parent)
+        self._pending: List[PendingDerived] = []
+        self._generation = 0  # increased at each lock: background syncs of an older unlock stop
 
     # ------------------------------------------------------------------ state
 
@@ -141,6 +168,9 @@ class Session:
             except CardError as exc:
                 logger.debug("logout failed: %s", exc)
             self._index.clear()
+            self.derived.clear()
+            self._pending.clear()
+            self._generation += 1
             self._card_id = None
             self._export_times.clear()
         if self.state != STATE_NO_CARD or present:
@@ -268,11 +298,243 @@ class Session:
                     ignored += 1
                     continue
                 self._index[header.sid] = IndexEntry(sid=header.sid, meta=meta, fingerprint=header.fingerprint)
+            self.derived.set_masters(headers)
+            derived_errors = self._open_derived_stores()
         self.touch()
-        audit.info("unlocked: %d site entries indexed", len(self._index))
+        audit.info("unlocked: %d site entries indexed, %d derived", len(self._index), self.derived.count())
         if ignored:
             logger.info("%d password entries ignored: deprecated format, or no website in their label", ignored)
-        self._set_state(STATE_UNLOCKED, f"{len(self._index)} logins")
+        self._set_state(STATE_UNLOCKED, f"{len(self._index) + self.derived.count()} logins")
+        for error in derived_errors:
+            self.ui.notify("Derived passwords unavailable", error)
+        for fp in list(self.derived.sync_keys):
+            self._start_sync(fp)
+
+    # ------------------------------------------------------- derived passwords
+
+    def _open_derived_stores(self) -> List[str]:
+        """At unlock (card lock held): open the store of each master password that has a file
+        (and of the dedicated one, to fetch it when sync is on). Failures do not prevent the
+        unlock; they are returned as messages."""
+        errors = []
+        sync = self._sync_enabled()
+        for fp in self.derived.fingerprints_in_use():
+            master = self.derived.masters[fp]
+            if not self.derived.has_file(fp) and not sync:
+                continue  # opened when first needed
+            if not master.derivable:
+                errors.append(f"Master password {fp} cannot be derived: its export rights do not allow it.")
+                continue
+            try:
+                self._open_store(fp)
+                if sync:
+                    self._sync_key(fp)
+            except CardError as exc:
+                # a removed or reset card is noticed by the next poll() or request
+                logger.error("derived passwords of %s: %s", fp, exc)
+                errors.append(f"Master password {fp}: {exc}")
+            except AgentError as exc:
+                errors.append(exc.message)
+        return errors
+
+    def _derive_raw(self, fingerprint: str, salt: bytes) -> bytes:
+        """Card derivation (raises CardError). Callers hold or take the card lock."""
+        master = self.derived.masters.get(fingerprint)
+        if master is None:
+            raise AgentError(ErrorCode.NO_LOGINS_FOUND, f"Master password {fingerprint} is not on this card")
+        with self._card_lock:
+            raw = self.card.derive_master_password(master.sid, salt)
+        if len(raw) != derivation.DERIVED_SIZE:
+            raise CardError(f"unexpected derivation size {len(raw)}")
+        return raw
+
+    def _derive(self, fingerprint: str, salt: bytes) -> bytes:
+        try:
+            return self._derive_raw(fingerprint, salt)
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+
+    def _open_store(self, fingerprint: str):
+        """Store of a master password, derived and loaded on first use. Raises CardError."""
+        store = self.derived.stores.get(fingerprint)
+        if store is not None:
+            return store
+        if fingerprint in self.derived.unreadable:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"The derived passwords file of master password {fingerprint} "
+                                                      f"cannot be read: {self.derived.unreadable[fingerprint]}")
+        key = self._derive_raw(fingerprint, derivation.STORE_KEY_SALT)[:derived_store.KEY_LEN]
+        try:
+            return self.derived.open(fingerprint, key)
+        except StoreError as exc:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"The derived passwords file of master password {fingerprint} "
+                                                      f"cannot be read: {exc}") from exc
+
+    def _sync_key(self, fingerprint: str) -> bytes:
+        key = self.derived.sync_keys.get(fingerprint)
+        if key is None:
+            key = self._derive_raw(fingerprint, derivation.SYNC_KEY_SALT)[:32]
+            self.derived.sync_keys[fingerprint] = key
+        return key
+
+    def _dedicated_master(self) -> MasterPassword:
+        """The master password used for new derived passwords, created on the card if missing."""
+        master = self.derived.dedicated()
+        if master is not None:
+            if not master.derivable:
+                raise AgentError(ErrorCode.UNKNOWN_ERROR,
+                                 f"The master password '{DEDICATED_LABEL}' on the card does not allow derivation "
+                                 "(its export rights must allow plain export).")
+            return master
+        try:
+            with self._card_lock:
+                sid, fingerprint = self.card.generate_master_password(DEDICATED_LABEL, os.urandom(64),
+                                                                      MASTER_PASSWORD_SIZE, EXPORT_ALLOWED)
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+        master = MasterPassword(sid, fingerprint, DEDICATED_LABEL, EXPORT_ALLOWED)
+        self.derived.add_master(master)
+        audit.info("created master password %s (sid %d)", fingerprint, sid)
+        self.ui.notify("Master password created",
+                       f"A master password ({fingerprint}) was created on the card for derived passwords.")
+        return master
+
+    def _derived_password(self, fingerprint: str, entry: DerivedEntry) -> str:
+        """Rate-limited like an export."""
+        self._rate_limit()
+        raw = self._derive(fingerprint, derivation.build_salt(entry.domain, entry.login, entry.counter))
+        self._export_times.append(self._last_export)
+        self.touch()
+        return derivation.render(raw, entry.ptype, entry.length)
+
+    def generate_password(self, url: Optional[str], login: str, requester: str) -> Optional[str]:
+        """generate-password from a site: ask the user for a random or a derived password.
+        Returns the derived password, or None for a random one (generated by the caller)."""
+        if not url or not self.unlocked:
+            return None
+        page = matching.parse_url(url)
+        if page is None or page.scheme not in ("http", "https"):
+            return None
+        self.card_id()
+        domain = matching.compact_domain(url)
+        dedicated = self.derived.dedicated()
+        existing = None
+        if dedicated is not None and dedicated.derivable:
+            try:
+                existing = self._open_store(dedicated.fingerprint).get(domain, login)
+            except CardError as exc:
+                raise self._handle_card_failure(exc) from exc
+        request = GeneratorRequest(
+            requester=requester, domain=domain, login=login,
+            counter=existing.counter + 1 if existing else 0,
+            ptype=existing.ptype if existing else derivation.DEFAULT_TYPE,
+            length=existing.length if existing else derivation.DEFAULT_PASSWORD_LENGTH,
+            existing=existing is not None, master_exists=dedicated is not None)
+        choice = self.ui.ask_generator(request)
+        if choice is None:
+            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Password generation cancelled")
+        if not choice.derived:
+            return None
+        entry = DerivedEntry(domain, choice.login, choice.counter, choice.ptype, choice.length)
+        try:
+            entry.validate()
+        except ValueError as exc:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Invalid derivation parameters: {exc}") from exc
+
+        master = self._dedicated_master()
+        try:
+            self._open_store(master.fingerprint)  # fail now rather than when saving
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+        password = self._derived_password(master.fingerprint, entry)
+        now = self._clock()
+        self._pending = [p for p in self._pending if now - p.time < PENDING_DERIVED_LIFETIME
+                         and (p.entry.domain, p.entry.login) != (domain, entry.login)]
+        self._pending.append(PendingDerived(now, master.fingerprint, entry,
+                                            hashlib.sha256(password.encode("utf-8")).digest()))
+        audit.info("derived password generated for %s (master %s, counter %d), requested by %s", domain,
+                   master.fingerprint, entry.counter, requester)
+        return password
+
+    def _find_pending(self, domain: str, login: str, password: str) -> Optional[PendingDerived]:
+        now = self._clock()
+        self._pending = [p for p in self._pending if now - p.time < PENDING_DERIVED_LIFETIME]
+        digest = hashlib.sha256(password.encode("utf-8")).digest()
+        for p in self._pending:
+            if p.entry.domain == domain and p.entry.login == login and hmac.compare_digest(p.digest, digest):
+                return p
+        return None
+
+    def _derived_changed(self, fingerprint: str) -> None:
+        """Save the store (done by the index) and share it when sync is on."""
+        if self._sync_enabled():
+            try:
+                self._sync_key(fingerprint)
+            except CardError as exc:
+                logger.warning("no sync key for %s: %s", fingerprint, exc)
+                return
+            self._start_sync(fingerprint)
+
+    # -------------------------------------------------------------------- sync
+
+    def _sync_enabled(self) -> bool:
+        if not self.config.settings["nostr_sync"]:
+            return False
+        if not nostr_sync.available():
+            logger.warning("nostr_sync is on but coincurve or websockets is not installed")
+            return False
+        return True
+
+    def _start_sync(self, fingerprint: str) -> None:
+        store_key = self.derived.store_keys.get(fingerprint)
+        sync_key = self.derived.sync_keys.get(fingerprint)
+        if not store_key or not sync_key:
+            return
+        threading.Thread(target=self.sync_store, args=(fingerprint, store_key, sync_key, self._generation),
+                         name=f"sync-{fingerprint}", daemon=True).start()
+
+    def sync_store(self, fingerprint: str, store_key: bytes, sync_key: bytes, generation: int) -> None:
+        """Fetch the newest copy from the relays, merge it, save, and publish the result if the
+        relays do not have it yet. Runs in a background thread."""
+        relays = list(self.config.settings["nostr_relays"])
+        try:
+            remote = nostr_sync.get(sync_key, relays)
+        except Exception:
+            logger.exception("sync of %s: fetch failed", fingerprint)
+            return
+        remote_store, remote_time = None, 0
+        if remote is not None:
+            blob, remote_time = remote
+            try:
+                remote_store = derived_store.unseal(fingerprint, store_key, blob)
+            except StoreError as exc:
+                # e.g. written by a newer version: never overwrite it
+                logger.error("sync of %s: the copy on the relays cannot be read (%s); not published", fingerprint, exc)
+                return
+        with self.derived.lock:
+            if generation != self._generation:
+                return  # locked meanwhile
+            local = self.derived.stores.get(fingerprint)
+            if local is None or fingerprint in self.derived.unreadable:
+                return
+            if remote_store is not None and local.merge(remote_store):
+                self.derived.save(fingerprint)
+                audit.info("sync of %s: merged entries from the relays (%d entries)", fingerprint, len(local))
+            if remote_store == local:
+                return
+            blob = derived_store.seal(local, store_key)
+        if len(blob) > nostr_sync.MAX_SYNC_BLOB:
+            logger.warning("sync of %s: store too large to sync (%d bytes, at most %d); not published",
+                           fingerprint, len(blob), nostr_sync.MAX_SYNC_BLOB)
+            return
+        try:
+            accepted = nostr_sync.put(sync_key, blob, relays, created_at=max(int(time.time()), remote_time + 1))
+        except Exception:
+            logger.exception("sync of %s: publish failed", fingerprint)
+            return
+        if accepted:
+            logger.info("sync of %s: published to %d of %d relays", fingerprint, accepted, len(relays))
+        else:
+            logger.warning("sync of %s: no relay accepted the update", fingerprint)
 
     # ---------------------------------------------------------------- lookups
 
@@ -288,6 +550,15 @@ class Session:
                 "sid": entry.sid,
                 "login": entry.login,
                 "name": entry.site,
+                "rank": match.rank,
+                "autoFill": match.auto_fill,
+                "warnings": match.reasons,
+            })
+        for eid, _, entry, match in self.derived.find(url, submit_url):
+            results.append({
+                "sid": eid,
+                "login": entry.login,
+                "name": _derived_name(entry),
                 "rank": match.rank,
                 "autoFill": match.auto_fill,
                 "warnings": match.reasons,
@@ -317,33 +588,39 @@ class Session:
             self._sleep(wait)
         self._last_export = self._clock()
 
-    def get_credential(self, sid: int, url: str, submit_url: Optional[str], manual: bool,
-                       requester: str) -> Credential:
-        card_id = self.card_id()
-        entry = self._index.get(sid)
-        if entry is None:
-            raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown entry")
+    def _authorize_fill(self, card_id: str, approval_key: str, login: str, site: str, urls: List[str],
+                        url: str, submit_url: Optional[str], manual: bool, requester: str) -> matching.ParsedUrl:
+        """Match, warning for manual-only matches, and approval. Returns the parsed page."""
         page = matching.parse_url(url)
-        match = matching.match_entry(url, submit_url, entry.urls)
+        match = matching.match_entry(url, submit_url, urls)
         if page is None or match is None:
-            audit.warning("refused: entry %d (%s) requested for non-matching %s", sid, entry.meta.url, url)
+            audit.warning("refused: entry %s (%s) requested for non-matching %s", approval_key, " ".join(urls), url)
             raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry does not match this site")
 
-        approved_by_warning = False
         if not match.auto_fill:
             if not manual:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Automatic fill not allowed here")
             accepted, _ = self.ui.confirm(
                 "Fill a password on a less safe page?",
-                f"{requester} wants to fill the login '{entry.login}' of "
-                f"{entry.site} into {matching.display_host(page.host)}.\n"
+                f"{requester} wants to fill the login '{login}' of "
+                f"{site} into {matching.display_host(page.host)}.\n"
                 f"Reason: {'; '.join(match.reasons)}.", warning=True)
             if not accepted:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Fill cancelled")
-            approved_by_warning = True
+        else:
+            self._check_approval(card_id, approval_key, login, page.host, requester)
+        return page
 
-        if not approved_by_warning:
-            self._check_approval(card_id, entry, page.host, requester)
+    def get_credential(self, sid: Union[int, str], url: str, submit_url: Optional[str], manual: bool,
+                       requester: str) -> Credential:
+        if isinstance(sid, str):
+            return self._get_derived_credential(sid, url, submit_url, manual, requester)
+        card_id = self.card_id()
+        entry = self._index.get(sid)
+        if entry is None:
+            raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown entry")
+        page = self._authorize_fill(card_id, entry.fingerprint, entry.login, entry.site, entry.urls, url,
+                                    submit_url, manual, requester)
 
         self._rate_limit()
         try:
@@ -376,63 +653,103 @@ class Session:
         audit.info("exported entry %d (%s) for %s, requested by %s", sid, entry.meta.url, page.host, requester)
         return Credential(login=header.meta.login, password=password)
 
-    def _check_approval(self, card_id: str, entry: IndexEntry, page_host: str, requester: str) -> None:
+    def _get_derived_credential(self, eid: str, url: str, submit_url: Optional[str], manual: bool,
+                                requester: str) -> Credential:
+        card_id = self.card_id()
+        found = self.derived.lookup(eid)
+        if found is None:
+            raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown entry")
+        fingerprint, entry = found
+        page = self._authorize_fill(card_id, eid, entry.login, _derived_name(entry), [entry.domain], url,
+                                    submit_url, manual, requester)
+        password = self._derived_password(fingerprint, entry)
+        audit.info("derived entry %s (%s) for %s, requested by %s", eid, entry.domain, page.host, requester)
+        return Credential(login=entry.login, password=password)
+
+    def _check_approval(self, card_id: str, approval_key: str, login: str, page_host: str, requester: str) -> None:
+        """approval_key: the secret fingerprint of a card entry, or the id of a derived entry."""
         mode = self.config.settings["approval_mode"]
         if mode == "never":
             return
         if mode == "first":
-            decision = self.config.get_approval(card_id, entry.fingerprint, page_host)
+            decision = self.config.get_approval(card_id, approval_key, page_host)
             if decision == "allow":
                 return
             if decision == "deny":
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Denied for this site")
         accepted, remember = self.ui.confirm(
             "Allow password fill?",
-            f"{requester} requests the password of '{entry.login}' "
+            f"{requester} requests the password of '{login}' "
             f"for {matching.display_host(page_host)}.",
             remember_option=(mode == "first"))
         if mode == "first" and remember:
-            self.config.set_approval(card_id, entry.fingerprint, page_host, "allow" if accepted else "deny")
+            self.config.set_approval(card_id, approval_key, page_host, "allow" if accepted else "deny")
         if not accepted:
             raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Fill denied")
 
     # ------------------------------------------------------------------ save
 
-    def save_login(self, url: str, login: str, password: str, sid: Optional[int],
+    def save_login(self, url: str, login: str, password: str, sid: Optional[Union[int, str]],
                    requester: str) -> str:
+        """set-login. A password generated as a derived password (generate_password) may be
+        kept as a derived entry or stored on the card, as the user chooses. Updating an entry
+        replaces it, whichever way the old and the new one are stored."""
         card_id = self.card_id()
         page = matching.parse_url(url)
         if page is None or page.scheme not in ("http", "https"):
             raise AgentError(ErrorCode.NO_URL_PROVIDED, "Invalid URL")
         if not password:
             raise AgentError(ErrorCode.UNKNOWN_ERROR, "Empty password")
+        login = login or ""
 
         old = None
-        if sid is not None:
+        old_derived = None  # (fingerprint, entry)
+        if isinstance(sid, str):
+            old_derived = self.derived.lookup(sid)
+            if old_derived is None or matching.match_entry(url, None, [old_derived[1].domain]) is None:
+                raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry to update does not match this site")
+        elif sid is not None:
             old = self._index.get(sid)
             if old is None or matching.match_entry(url, None, old.urls) is None:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry to update does not match this site")
 
-        # Keep the descriptor of an updated entry; new entries have none (the site is shown instead)
-        meta = LabelMeta(descriptor=old.meta.descriptor if old else "", login=login or "",
-                         url=matching.compact_domain(url))
-        try:
-            data = encode_password(password)
-            label = encode_label(meta)
-        except SecretFormatError as exc:
-            raise AgentError(ErrorCode.UNKNOWN_ERROR,
-                             f"Cannot store this login on the card: {exc}. Login and website together "
-                             "must fit in 124 bytes.") from exc
-
+        domain = matching.compact_domain(url)
         site = matching.display_host(page.host)
-        if old:
+        updating = old is not None or old_derived is not None
+        if updating:
             title, text = "Update password?", f"{requester} wants to update the password of '{login}' on {site}."
         else:
             title, text = "Save new login?", f"{requester} wants to save the login '{login}' for {site}."
-        accepted, _ = self.ui.confirm(title, text)
-        if not accepted:
-            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Save cancelled")
 
+        def card_payload():
+            # Keep the descriptor of an updated entry; new entries have none (the site is shown instead)
+            meta = LabelMeta(descriptor=old.meta.descriptor if old else "", login=login, url=domain)
+            try:
+                return meta, encode_password(password), encode_label(meta)
+            except SecretFormatError as exc:
+                raise AgentError(ErrorCode.UNKNOWN_ERROR,
+                                 f"Cannot store this login on the card: {exc}. Login and website together "
+                                 "must fit in 124 bytes.") from exc
+
+        pending = self._find_pending(domain, login, password)
+        if pending is None:
+            payload = card_payload()  # refuse before asking the user
+            accepted, _ = self.ui.confirm(title, text)
+            if not accepted:
+                raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Save cancelled")
+        else:
+            choice = self.ui.choose(title, text + "\nThis password was derived from the master password on the "
+                                    "card. Keep it as:", [
+                                        "Derived password: only its parameters are kept, in an encrypted "
+                                        "file (no space used on the card)",
+                                        "Standard password: stored on the card with its login and site"])
+            if choice not in (0, 1):
+                raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Save cancelled")
+            if choice == 0:
+                return self._save_derived(card_id, page, pending, old, old_derived, site, updating)
+            payload = card_payload()
+
+        meta, data, label = payload
         try:
             with self._card_lock:
                 new_sid, fingerprint = self.card.import_secret(SECRET_TYPE_PASSWORD, SUBTYPE_LABEL_WITH_META,
@@ -442,12 +759,54 @@ class Session:
         self._index[new_sid] = IndexEntry(sid=new_sid, meta=meta, fingerprint=fingerprint)
         # the user just confirmed this login for this site
         self.config.set_approval(card_id, fingerprint, page.host, "allow")
+        if pending is not None:
+            self._pending.remove(pending)
         self.touch()
 
-        if old is None:
+        if old_derived is not None:
+            self._remove_derived(*old_derived)
+        if old is not None:
+            self._delete_replaced(old, login, site)
+        if not updating:
             audit.info("saved entry %d for %s", new_sid, page.host)
             return "created"
-        # Update = import, then delete the old secret (the applet cannot edit in place).
+        audit.info("updated entry %s -> %d for %s", sid, new_sid, page.host)
+        return "updated"
+
+    def _save_derived(self, card_id: str, page: matching.ParsedUrl, pending: PendingDerived,
+                      old: Optional[IndexEntry], old_derived, site: str, updating: bool) -> str:
+        fp, entry = pending.fingerprint, pending.entry
+        try:
+            self._open_store(fp)
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+        try:
+            self.derived.put(fp, entry)
+        except (OSError, StoreError) as exc:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Cannot save the derived password: {exc}") from exc
+        self._pending.remove(pending)
+        new_id = entry_id(fp, entry.domain, entry.login)
+        self.config.set_approval(card_id, new_id, page.host, "allow")
+        self.touch()
+        self._derived_changed(fp)
+        if old_derived is not None and entry_id(old_derived[0], old_derived[1].domain, old_derived[1].login) != new_id:
+            self._remove_derived(*old_derived)
+        if old is not None:
+            self._delete_replaced(old, entry.login, site)
+        audit.info("%s derived entry %s for %s (master %s, counter %d)", "updated" if updating else "saved",
+                   new_id, page.host, fp, entry.counter)
+        return "updated" if updating else "created"
+
+    def _remove_derived(self, fingerprint: str, entry: DerivedEntry) -> None:
+        try:
+            self.derived.remove(fingerprint, entry.domain, entry.login)
+        except (OSError, StoreError) as exc:
+            logger.error("removal of derived entry %s/%s failed: %s", entry.domain, entry.login, exc)
+            return
+        self._derived_changed(fingerprint)
+
+    def _delete_replaced(self, old: IndexEntry, login: str, site: str) -> None:
+        """Update = import, then delete the old secret (the applet cannot edit in place)."""
         try:
             with self._card_lock:
                 deleted = self.card.delete_secret(old.sid)
@@ -459,5 +818,3 @@ class Session:
         else:
             self.ui.notify("Old entry kept", f"The new password was saved, but the previous entry for "
                                              f"'{login}' on {site} could not be deleted.")
-        audit.info("updated entry %d -> %d for %s", old.sid, new_sid, page.host)
-        return "updated"

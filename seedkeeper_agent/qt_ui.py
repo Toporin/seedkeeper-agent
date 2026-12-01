@@ -10,10 +10,11 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QInputDialog, QLabel,
-                               QLineEdit, QMenu, QMessageBox, QSystemTrayIcon, QVBoxLayout)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QRadioButton,
+                               QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from .ui import UserInterface
+from .ui import GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,106 @@ class ConfirmDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class GeneratorDialog(QDialog):
+    """Random password, or one derived from the master password with its parameters."""
+
+    SETS = (("a-z", 1), ("A-Z", 2), ("0-9", 4), ("!#$%...", 8))
+    WORDS = (12, 18, 24)
+
+    def __init__(self, request: GeneratorRequest):
+        super().__init__()
+        self.setWindowTitle("Seedkeeper - New password")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint)
+        layout = QVBoxLayout(self)
+        intro = QLabel(f"<b>{_escape(request.requester)}</b> asks for a new password for "
+                       f"<b>{_escape(request.domain)}</b>.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.derived = QRadioButton("Derived from the master password on the card\n"
+                                    "(nothing stored on the card; its parameters are kept in an encrypted file)")
+        self.random = QRadioButton("Random (stored on the card if you save it)")
+        self.derived.setChecked(True)
+        layout.addWidget(self.derived)
+
+        self.params = QWidget()
+        form = QFormLayout(self.params)
+        self.login = QLineEdit(request.login)
+        form.addRow("Login:", self.login)
+        self.counter = QSpinBox()
+        self.counter.setRange(0, 2 ** 31 - 1)
+        self.counter.setValue(min(request.counter, 2 ** 31 - 1))
+        form.addRow("Counter:", self.counter)
+        self.kind = QComboBox()
+        self.kind.addItems(["Password", "BIP39 mnemonic"])
+        form.addRow("Type:", self.kind)
+        sets_row = QWidget()
+        sets_layout = QHBoxLayout(sets_row)
+        sets_layout.setContentsMargins(0, 0, 0, 0)
+        self.sets = []
+        for text, bit in self.SETS:
+            box = QCheckBox(text)
+            box.setChecked(bool(request.ptype & bit) if request.ptype else True)
+            sets_layout.addWidget(box)
+            self.sets.append((box, bit))
+        form.addRow("Characters:", sets_row)
+        self.length = QSpinBox()
+        self.length.setRange(4, 64)
+        self.length.setValue(request.length if request.ptype else 16)
+        form.addRow("Length:", self.length)
+        self.words = QComboBox()
+        self.words.addItems([str(w) for w in self.WORDS])
+        self.words.setCurrentText(str(request.length if request.ptype == 0 else 12))
+        form.addRow("Words:", self.words)
+        self._form = form
+        layout.addWidget(self.params)
+        if request.existing:
+            layout.addWidget(QLabel("A derived password is already saved for this login: the counter was "
+                                    "increased to give a new one."))
+        if not request.master_exists:
+            note = QLabel("A master password will first be created on the card.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        layout.addWidget(self.random)
+
+        self.error = QLabel("")
+        self.error.setStyleSheet("color: #c62828")
+        layout.addWidget(self.error)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self.kind.setCurrentIndex(1 if request.ptype == 0 else 0)
+        for widget in (self.derived, self.random):
+            widget.toggled.connect(self._update)
+        self.kind.currentIndexChanged.connect(self._update)
+        for box, _ in self.sets:
+            box.toggled.connect(self._update)
+        self._update()
+
+    def _mask(self) -> int:
+        return sum(bit for box, bit in self.sets if box.isChecked())
+
+    def _update(self):
+        self.params.setEnabled(self.derived.isChecked())
+        bip39 = self.kind.currentIndex() == 1
+        for widget in (self.length, self.sets[0][0].parentWidget()):
+            self._form.setRowVisible(widget, not bip39)
+        self._form.setRowVisible(self.words, bip39)
+        ok = not self.derived.isChecked() or bip39 or self._mask() != 0
+        self.error.setText("" if ok else "Choose at least one set of characters.")
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(ok)
+
+    def choice(self) -> GeneratorChoice:
+        if not self.derived.isChecked():
+            return GeneratorChoice(derived=False)
+        bip39 = self.kind.currentIndex() == 1
+        return GeneratorChoice(derived=True, login=self.login.text(), counter=self.counter.value(),
+                               ptype=0 if bip39 else self._mask(),
+                               length=int(self.words.currentText()) if bip39 else self.length.value())
+
+
 def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -171,6 +272,29 @@ class QtUserInterface(UserInterface):
             accepted = dialog.exec() == QDialog.Accepted
             # Only approvals are remembered: a reflex Deny must not block the site for good
             return accepted, accepted and remember_option and dialog.remember.isChecked()
+        return self._call(show)
+
+    def choose(self, title, text, options):
+        def show():
+            box = QMessageBox()
+            box.setWindowTitle(f"Seedkeeper - {title}")
+            box.setWindowFlag(Qt.WindowStaysOnTopHint)
+            box.setText(text)
+            buttons = [box.addButton(option, QMessageBox.AcceptRole) for option in options]
+            cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+            box.setDefaultButton(buttons[0])
+            box.setEscapeButton(cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            return buttons.index(clicked) if clicked in buttons else None
+        return self._call(show)
+
+    def ask_generator(self, request):
+        def show():
+            dialog = GeneratorDialog(request)
+            dialog.raise_()
+            dialog.activateWindow()
+            return dialog.choice() if dialog.exec() == QDialog.Accepted else None
         return self._call(show)
 
     def ask_text(self, title, text, default=""):

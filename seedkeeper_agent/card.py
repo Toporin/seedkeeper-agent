@@ -6,6 +6,7 @@ for tests and for developing the extension without hardware.
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .constants import EXPORT_ALLOWED
+from .constants import EXPORT_ALLOWED, EXPORT_MASK, SECRET_TYPE_MASTER_PASSWORD
 from .secret_format import LabelMeta, SecretFormatError, decode_label, is_password_with_meta
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,16 @@ class CardBackend:
     def delete_secret(self, sid: int) -> bool:
         raise NotImplementedError
 
+    def generate_master_password(self, label: str, entropy: bytes, size: int, export_rights: int) -> Tuple[int, str]:
+        """Master password (type 0x91) generated on the card from its own randomness and
+        `entropy`. Returns (sid, fingerprint)."""
+        raise NotImplementedError
+
+    def derive_master_password(self, sid: int, salt: bytes) -> bytes:
+        """HMAC-SHA512 computed by the card over master password `sid`, with `salt` as the
+        HMAC key (64 bytes). The card signs the result; the backend checks the signature."""
+        raise NotImplementedError
+
     def close(self) -> None:
         pass
 
@@ -137,6 +148,7 @@ class MockCard(CardBackend):
         self._next_sid = 1
         self._authentikey = os.urandom(65)
         self.export_count = 0
+        self.derive_count = 0
         self._reset_pending = False
         self._load()
 
@@ -256,6 +268,35 @@ class MockCard(CardBackend):
         removed = self._secrets.pop(sid, None) is not None
         self._save()
         return removed
+
+    def generate_master_password(self, label: str, entropy: bytes, size: int, export_rights: int) -> Tuple[int, str]:
+        self._require_unlocked()
+        if not 16 <= size <= 64 or len(entropy) > size:
+            raise CardError("invalid size or entropy")
+        # as the applet: the secret is SHA-512(entropy | card randomness), cut to `size` bytes
+        secret = hashlib.sha512(bytes(entropy) + os.urandom(size)).digest()[:size]
+        data = bytes([size]) + secret
+        sid = self._next_sid
+        self._next_sid += 1
+        header = SecretHeader(sid, SECRET_TYPE_MASTER_PASSWORD, 0x00, label.encode("utf-8"), fingerprint_of(data),
+                              export_rights)
+        self._secrets[sid] = (header, data)
+        self._save()
+        return sid, header.fingerprint
+
+    def derive_master_password(self, sid: int, salt: bytes) -> bytes:
+        self._require_unlocked()
+        if sid not in self._secrets:
+            raise CardError("secret not found")
+        header, data = self._secrets[sid]
+        if header.type != SECRET_TYPE_MASTER_PASSWORD:
+            raise CardError("wrong secret type")
+        if header.export_rights & EXPORT_MASK != EXPORT_ALLOWED:
+            raise CardError("derivation not allowed by the export rights of this master password")
+        if len(salt) > 128:
+            raise CardError("salt too long")
+        self.derive_count += 1
+        return hmac.new(bytes(salt), data[1:1 + data[0]], hashlib.sha512).digest()
 
 
 def _is_card_reset(exc: Exception) -> bool:
@@ -467,6 +508,39 @@ class PysatochipCard(CardBackend):
         with self._lock:
             _, _, _, result = self._call(self._cc.seedkeeper_reset_secret, sid)
         return bool(result.get("is_reset"))
+
+    @staticmethod
+    def _status_error(sw1: int, sw2: int, what: str) -> CardError:
+        sw = (sw1 << 8) | sw2
+        if sw == 0x9C01:
+            return CardFull("Not enough memory on the card")
+        if sw == 0x9C06:
+            return CardLocked("PIN required")
+        if sw == 0x9C31:
+            return CardError(f"{what}: not allowed by the export rights of the master password "
+                             "(derivation needs plain export allowed, 0x01)")
+        if sw == 0x9C38:
+            return CardError(f"{what}: not a master password")
+        if sw == 0x9C08:
+            return CardError(f"{what}: secret not found")
+        return CardError(f"{what}: card error {sw:#06x}")
+
+    def generate_master_password(self, label: str, entropy: bytes, size: int, export_rights: int) -> Tuple[int, str]:
+        with self._lock:
+            _, sw1, sw2, result = self._call(self._cc.seedkeeper_generate_random_secret,
+                                             SECRET_TYPE_MASTER_PASSWORD, 0x00, size, export_rights, label,
+                                             0x00, bytes(entropy))
+        if result.get("id") is None:
+            raise self._status_error(sw1, sw2, "Cannot create the master password")
+        return result["id"], result["fingerprint"]
+
+    def derive_master_password(self, sid: int, salt: bytes) -> bytes:
+        with self._lock:
+            # pysatochip checks the authentikey signature over the result
+            _, sw1, sw2, result = self._call(self._cc.seedkeeper_derive_master_password, bytes(salt), sid)
+        if "derived_data_list" not in result:
+            raise self._status_error(sw1, sw2, "Cannot derive the master password")
+        return bytes(result["derived_data_list"])
 
     def close(self) -> None:
         if self._cc is None:

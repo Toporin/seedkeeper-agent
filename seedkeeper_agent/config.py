@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Dict, Optional
 
+from .nostr_sync import DEFAULT_RELAYS
 from .paths import config_dir, ensure_private_dir
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,9 @@ DEFAULT_SETTINGS = {
     "export_burst_window_seconds": 300,
     "password_generator_length": 24,
     "shim_autostart_agent": True,
+    # Share the parameters of derived passwords through Nostr relays (needs '.[sync]')
+    "nostr_sync": False,
+    "nostr_relays": list(DEFAULT_RELAYS),
 }
 
 

@@ -36,6 +36,9 @@ def cmd_run(args) -> int:
     if args.auto_approve_for_tests and args.mock_card is None:
         print("--auto-approve-for-tests requires --mock-card", file=sys.stderr)
         return 2
+    if args.derive_for_tests and not args.auto_approve_for_tests:
+        print("--derive-for-tests requires --auto-approve-for-tests", file=sys.stderr)
+        return 2
     setup_logging(args.verbose)
     from .server import AgentServer, AlreadyRunning
     from .session import Session
@@ -48,6 +51,10 @@ def cmd_run(args) -> int:
         if args.auto_approve_for_tests:
             # Enters the PIN and accepts every confirmation: automated tests only.
             ui = ScriptedUserInterface(pin=args.mock_pin, accept=True, remember=True)
+            if args.derive_for_tests:
+                from .ui import GeneratorChoice
+                # generate-password gives a derived password with the proposed parameters
+                ui.generator = lambda r: GeneratorChoice(True, r.login, r.counter, r.ptype, r.length)
         else:
             ui = TerminalUserInterface()
         session = Session(card, config, ui)
@@ -151,6 +158,8 @@ def main(argv=None) -> int:
     run.add_argument("--mock-pin", default="123456", help="PIN of the simulated card")
     run.add_argument("--auto-approve-for-tests", action="store_true",
                      help="with --mock-card only: enter the PIN and accept every confirmation automatically")
+    run.add_argument("--derive-for-tests", action="store_true",
+                     help="with --auto-approve-for-tests only: generate derived passwords")
     run.add_argument("-v", "--verbose", action="store_true")
     run.set_defaults(func=cmd_run)
 

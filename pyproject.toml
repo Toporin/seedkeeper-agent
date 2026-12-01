@@ -14,11 +14,14 @@ dependencies = [
     "pyscard>=2.0",
     "PyNaCl>=1.5",
     "publicsuffixlist>=1.0",
+    "cryptography>=41",  # AES-256-GCM of the derived passwords file (already required by pysatochip)
+    "mnemonic>=0.20",  # BIP39 derived passwords
 ]
 
 [project.optional-dependencies]
 gui = ["PySide6-Essentials>=6.6"]
 test = ["pytest>=8"]
+sync = ["coincurve>=20", "websockets>=12"]  # Nostr sync of the derived passwords file
 
 [project.scripts]
 seedkeeper-agent = "seedkeeper_agent.__main__:main"

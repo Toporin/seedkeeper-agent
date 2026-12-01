@@ -22,7 +22,7 @@ Requirements: Python 3.10+, `pcscd` running (Linux), a PC/SC reader.
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e /path/to/pysatochip   # or from PyPI
-.venv/bin/pip install -e '.[gui,test]'
+.venv/bin/pip install -e '.[gui,test]'    # add ',sync' for Nostr sync of derived passwords
 ```
 
 Load the extension unpacked from `seedkeeper-browser/keepassxc-browser` (Chromium: `chrome://extensions`, developer
@@ -73,6 +73,22 @@ Updating a password imports a new secret (keeping the descriptor) and deletes th
 Password secrets with the default subtype `0x00` (login and URL inside the secret), and the `sk:<host>|<login>`
 label convention of early test builds, are deprecated and ignored.
 
+## Derived passwords
+
+A password can also be **derived** from a master password on the card (type `0x91`) instead of being stored on it:
+the card computes HMAC-SHA512 of the master password with a salt made of the site, the login and a counter, and the
+agent turns the result into a password string (LessPass rendering) or a BIP39 mnemonic. No card memory is used per
+site; the parameters (domain, login, counter, type, length) are kept in an encrypted file per master password
+(`derived-<fingerprint>.zenc`, AES-256-GCM with a key also derived by the card), and can be shared between computers
+through Nostr relays (`nostr_sync`, off by default, needs `pip install -e '.[sync]'`). On the relays the file is
+encrypted a second time with NIP-44 under a dedicated key: they see a public key, a padded size and update times,
+but not the content or the master password fingerprint.
+
+When the extension's password generator is used on a site, the agent asks for a random or a derived password; when
+that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
+master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
+and filled like the others. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
+
 ## Files
 
 | Platform | Config (`config.json`, `agent.log`) | Socket |
@@ -82,7 +98,8 @@ label convention of early test builds, are deprecated and ignored.
 | Windows | `%APPDATA%\seedkeeper-agent` | named pipe `\\.\pipe\seedkeeper-agent-<user>` |
 
 `config.json` holds settings, the browsers' public identification keys (per card) and remembered fill approvals
-(secret fingerprint + host). No password, PIN or site list is written to disk.
+(secret fingerprint or derived entry id + host). No password or PIN is written to disk. The sites and logins of
+derived passwords are in `derived-<fingerprint>.zenc`, encrypted with a key that only the card can derive.
 
 Settings (edit `config.json`, restart the agent):
 
@@ -96,6 +113,8 @@ Settings (edit `config.json`, restart the agent):
 | `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many successful exports |
 | `password_generator_length` | 24 | `generate-password` |
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
+| `nostr_sync` | false | share the derived passwords file through Nostr relays (needs `.[sync]`) |
+| `nostr_relays` | 5 public relays | relays used by `nostr_sync` |
 
 ## Site matching
 

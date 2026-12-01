@@ -189,3 +189,26 @@ def test_update_keeps_the_descriptor(ext, card, unlocked):
     save(ext, url="https://mail.example.com/", login="bob", password="new", uuid=entry["uuid"])
     [header] = card.list_headers()
     assert header.meta == LabelMeta("Work mail", "bob", "mail.example.com")
+
+
+def test_generate_password_derived(ext, unlocked, ui):
+    from seedkeeper_agent.ui import GeneratorChoice
+    ext.associate()
+    random_pw = ext.request("generate-password")["password"]
+    assert len(random_pw) == 24 and ui.generator_requests == []
+
+    ui.generator = lambda r: GeneratorChoice(derived=True, login=r.login, counter=r.counter, ptype=7, length=20)
+    reply = ext.request("generate-password", url="https://example.com/join", login="alice", keys=ext.keys())
+    password = reply["password"]
+    assert len(password) == 20 and ui.generator_requests[-1].domain == "example.com"
+    assert save(ext, url="https://example.com/join", login="alice", password=password)["error"] == "success"
+
+    [entry] = ext.request("get-logins", url="https://example.com/", keys=ext.keys())["entries"]
+    assert entry["uuid"].startswith("d-") and entry["password"] == ""
+    cred = ext.request("get-credential", uuid=entry["uuid"], url="https://example.com/", keys=ext.keys())
+    assert cred["password"] == password and cred["uuid"] == entry["uuid"]
+
+
+def test_generate_password_with_url_needs_association(ext, unlocked, ui):
+    reply = ext.request("generate-password", url="https://example.com/", login="", keys=[{"id": "x", "key": "y"}])
+    assert reply["errorCode"] == ErrorCode.ASSOCIATION_FAILED

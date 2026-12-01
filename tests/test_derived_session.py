@@ -1,0 +1,264 @@
+import pytest
+
+from seedkeeper_agent import derivation, derived_store, nostr_sync
+from seedkeeper_agent.constants import EXPORT_SECURE_ONLY, ErrorCode
+from seedkeeper_agent.derived_index import DEDICATED_LABEL, entry_id
+from seedkeeper_agent.derived_store import DerivedEntry
+from seedkeeper_agent.session import AgentError
+from seedkeeper_agent.ui import GeneratorChoice
+
+URL = "https://www.example.com/signup"
+
+
+def derived(login="alice", counter=None, ptype=15, length=16):
+    def answer(request):
+        return GeneratorChoice(derived=True, login=login, counter=request.counter if counter is None else counter,
+                               ptype=ptype, length=length)
+    return answer
+
+
+def masters(card):
+    return [h for h in card.list_headers() if h.type == 0x91]
+
+
+def expected(card, domain, login, counter=0, ptype=15, length=16):
+    master = masters(card)[0]
+    _, data = card._secrets[master.sid]
+    raw = derivation.hmac_derive(data[1:], derivation.build_salt(domain, login, counter))
+    return derivation.render(raw, ptype, length)
+
+
+def relock(session):
+    session.lock("test")
+    session.unlock_with_pin("1234")
+
+
+def test_random_by_default(unlocked, card):
+    assert unlocked.generate_password(URL, "alice", "t") is None
+    assert masters(card) == []  # nothing created for a random password
+
+
+def test_generate_save_and_fill_derived(unlocked, card, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    assert password == expected(card, "example.com", "alice")
+    [master] = masters(card)
+    assert master.label == DEDICATED_LABEL.encode() and master.export_rights == 0x01
+    assert ui.generator_requests[-1].master_exists is False
+
+    exports = card.export_count
+    assert unlocked.save_login(URL, "alice", password, None, "t") == "created"
+    assert "derived" in ui.choices[-1][2][0].lower()
+    assert len(card.list_headers()) == 1  # no Password secret: only the master password
+    assert card.export_count == exports
+    path = derived_store.store_path(unlocked.config.path.parent, master.fingerprint)
+    assert path.exists()
+
+    relock(unlocked)  # parameters come back from the encrypted file
+    [found] = unlocked.find_logins("https://login.example.com/", None)
+    assert found["sid"] == entry_id(master.fingerprint, "example.com", "alice")
+    assert (found["login"], found["name"], found["rank"]) == ("alice", "example.com (derived)", 50)
+    credential = unlocked.get_credential(found["sid"], "https://example.com/", None, manual=False, requester="t")
+    assert (credential.login, credential.password) == ("alice", password)
+
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(found["sid"], "https://example.org/", None, manual=False, requester="t")
+    assert exc.value.code == ErrorCode.ACTION_CANCELLED_OR_DENIED
+
+
+def test_master_password_created_once(unlocked, card, ui):
+    ui.generator = derived()
+    unlocked.generate_password(URL, "alice", "t")
+    relock(unlocked)
+    unlocked.generate_password("https://other.org/", "bob", "t")
+    assert len(masters(card)) == 1
+    assert ui.generator_requests[-1].master_exists is True
+
+
+def test_new_password_for_saved_login_uses_next_counter(unlocked, card, ui):
+    ui.generator = derived()
+    first = unlocked.generate_password(URL, "alice", "t")
+    unlocked.save_login(URL, "alice", first, None, "t")
+    eid = unlocked.find_logins(URL, None)[0]["sid"]
+
+    ui.generator = derived(ptype=0, length=12)
+    second = unlocked.generate_password(URL, "alice", "t")
+    request = ui.generator_requests[-1]
+    assert (request.counter, request.existing) == (1, True)
+    assert len(second.split()) == 12 and second == expected(card, "example.com", "alice", 1, 0, 12)
+    assert unlocked.save_login(URL, "alice", second, eid, "t") == "updated"
+    [found] = unlocked.find_logins(URL, None)
+    assert found["sid"] == eid
+    assert unlocked.get_credential(eid, URL, None, manual=False, requester="t").password == second
+
+
+def test_choose_standard_stores_on_card(unlocked, card, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    ui.choice = 1
+    unlocked.save_login(URL, "alice", password, None, "t")
+    [entry] = unlocked.find_logins(URL, None)
+    assert isinstance(entry["sid"], int)
+    assert unlocked.get_credential(entry["sid"], URL, None, manual=False, requester="t").password == password
+
+
+def test_cancelled_choice_saves_nothing(unlocked, card, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    ui.choice = None
+    with pytest.raises(AgentError):
+        unlocked.save_login(URL, "alice", password, None, "t")
+    assert unlocked.find_logins(URL, None) == []
+
+
+def test_choice_only_for_the_generated_password(unlocked, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    unlocked.save_login(URL, "bob", password, None, "t")  # another login: not the derived password
+    unlocked.save_login(URL, "alice", "typed by hand", None, "t")
+    assert ui.choices == []
+    assert all(isinstance(e["sid"], int) for e in unlocked.find_logins(URL, None))
+
+
+def test_card_entry_replaced_by_derived(unlocked, card, ui):
+    unlocked.save_login(URL, "alice", "old password", None, "t")
+    old_sid = unlocked.find_logins(URL, None)[0]["sid"]
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    assert unlocked.save_login(URL, "alice", password, old_sid, "t") == "updated"
+    [entry] = unlocked.find_logins(URL, None)
+    assert isinstance(entry["sid"], str)
+    assert old_sid not in [h.sid for h in card.list_headers()]
+
+
+def test_derived_entry_replaced_by_card_entry(unlocked, card, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    unlocked.save_login(URL, "alice", password, None, "t")
+    eid = unlocked.find_logins(URL, None)[0]["sid"]
+    unlocked.save_login(URL, "alice", "typed by hand", eid, "t")
+    [entry] = unlocked.find_logins(URL, None)
+    assert isinstance(entry["sid"], int)
+    relock(unlocked)
+    assert len(unlocked.find_logins(URL, None)) == 1
+
+
+def test_derived_fill_asks_approval_and_is_rate_limited(unlocked, ui, clock):
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    unlocked.config.approvals.clear()
+    eid = unlocked.find_logins(URL, None)[0]["sid"]
+    ui.accept = False
+    with pytest.raises(AgentError):
+        unlocked.get_credential(eid, URL, None, manual=False, requester="t")
+    ui.accept = True
+    unlocked.config.settings["export_burst_limit"] = 2
+    unlocked._export_times.clear()
+    for _ in range(2):
+        unlocked.get_credential(eid, URL, None, manual=False, requester="t")
+    with pytest.raises(AgentError) as exc:
+        unlocked.get_credential(eid, URL, None, manual=False, requester="t")
+    assert "Too many" in exc.value.message
+
+
+def test_http_page_is_manual_only(unlocked, ui):
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    [entry] = unlocked.find_logins("http://example.com/", None)
+    assert entry["autoFill"] is False
+    with pytest.raises(AgentError):
+        unlocked.get_credential(entry["sid"], "http://example.com/", None, manual=False, requester="t")
+
+
+def test_master_password_that_cannot_be_derived(unlocked, card, ui):
+    card.generate_master_password(DEDICATED_LABEL, b"", 64, EXPORT_SECURE_ONLY)
+    relock(unlocked)
+    ui.generator = derived()
+    with pytest.raises(AgentError) as exc:
+        unlocked.generate_password(URL, "alice", "t")
+    assert "export rights" in exc.value.message
+    assert len(masters(card)) == 1
+
+
+def test_unreadable_file_is_never_overwritten(unlocked, card, ui):
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    fp = masters(card)[0].fingerprint
+    path = derived_store.store_path(unlocked.config.path.parent, fp)
+    damaged = path.read_bytes()[:-1] + b"\x00"
+    path.write_bytes(damaged)
+    relock(unlocked)
+    assert unlocked.unlocked and unlocked.find_logins(URL, None) == []
+    assert any("Derived passwords unavailable" == n[0] for n in ui.notifications)
+    with pytest.raises(AgentError):
+        unlocked.generate_password(URL, "bob", "t")
+    assert path.read_bytes() == damaged
+
+
+def test_store_of_another_master_password(unlocked, card):
+    """Any master password with a store file is used, e.g. one shared from another card."""
+    sid, fp = card.generate_master_password("my own", b"", 64, 0x01)
+    _, data = card._secrets[sid]
+    key = derivation.hmac_derive(data[1:], derivation.STORE_KEY_SALT)[:32]
+    store = derived_store.DerivedStore(fp)
+    store.put(DerivedEntry("example.com", "carol", 4, 3, 10))
+    derived_store.save_file(derived_store.store_path(unlocked.config.path.parent, fp), store, key)
+    relock(unlocked)
+    [entry] = unlocked.find_logins(URL, None)
+    password = unlocked.get_credential(entry["sid"], URL, None, manual=False, requester="t").password
+    raw = derivation.hmac_derive(data[1:], derivation.build_salt("example.com", "carol", 4))
+    assert password == derivation.render(raw, 3, 10)
+
+
+def test_lock_forgets_derived_state(unlocked, ui):
+    ui.generator = derived()
+    password = unlocked.generate_password(URL, "alice", "t")
+    unlocked.lock("test")
+    assert not unlocked.derived.stores and not unlocked.derived.store_keys and not unlocked._pending
+    unlocked.unlock_with_pin("1234")
+    unlocked.save_login(URL, "alice", password, None, "t")  # no longer a pending derived password
+    assert ui.choices == []
+
+
+def test_sync_merges_and_publishes(unlocked, card, ui, monkeypatch):
+    published = []
+    remote = {}
+    monkeypatch.setattr(nostr_sync, "available", lambda: True)
+    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: remote.get(key))
+    monkeypatch.setattr(nostr_sync, "put", lambda key, blob, relays, created_at=None: published.append(
+        (key, blob, created_at)) or len(relays))
+    monkeypatch.setattr("threading.Thread.start", lambda self: None)  # run syncs by hand
+    unlocked.config.settings["nostr_sync"] = True
+
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    fp = masters(card)[0].fingerprint
+    store_key, sync_key = unlocked.derived.store_keys[fp], unlocked.derived.sync_keys[fp]
+    _, data = card._secrets[masters(card)[0].sid]
+    assert sync_key == derivation.hmac_derive(data[1:], derivation.SYNC_KEY_SALT)[:32]
+
+    # another device added bob and changed alice's password
+    other = derived_store.DerivedStore(fp)
+    other.put(DerivedEntry("example.com", "alice", 3))
+    other.put(DerivedEntry("example.com", "bob"))
+    remote[sync_key] = (derived_store.seal(other, store_key), 2_000_000_000)
+    unlocked.sync_store(fp, store_key, sync_key, unlocked._generation)
+    store = unlocked.derived.stores[fp]
+    assert store.get("example.com", "alice").counter == 3 and store.get("example.com", "bob")
+    assert published == []  # the relays already have the merged result
+
+    store.put(DerivedEntry("example.com", "carol"))
+    unlocked.sync_store(fp, store_key, sync_key, unlocked._generation)
+    [(key, blob, created_at)] = published
+    assert key == sync_key and created_at == 2_000_000_001
+    assert derived_store.unseal(fp, store_key, blob) == store
+
+    # a copy that cannot be read is never overwritten
+    published.clear()
+    remote[sync_key] = (b"ZENC\x01" + bytes.fromhex(fp) + bytes(40), 1)
+    unlocked.sync_store(fp, store_key, sync_key, unlocked._generation)
+    assert published == []
+    # a sync from before a lock does nothing
+    remote.clear()
+    unlocked.sync_store(fp, store_key, sync_key, unlocked._generation - 1)
+    assert published == []

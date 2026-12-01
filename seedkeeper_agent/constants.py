@@ -9,7 +9,10 @@ MAX_MESSAGE_SIZE = 1024 * 1024
 
 # Seedkeeper applet constants (Seedkeeper-Applet Specifications.md, v0.2).
 SECRET_TYPE_PASSWORD = 0x90
-EXPORT_ALLOWED = 0x01
+SECRET_TYPE_MASTER_PASSWORD = 0x91
+EXPORT_ALLOWED = 0x01  # plaintext or encrypted export
+EXPORT_SECURE_ONLY = 0x02  # encrypted export only (the applet then refuses derivation)
+EXPORT_MASK = 0x03
 MAX_LABEL_BYTES = 127  # MAX_LABEL_SIZE in SeedKeeper.java
 MAX_FIELD_BYTES = 255  # a password is prefixed by a 1-byte length
 

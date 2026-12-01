@@ -1,0 +1,275 @@
+"""Share one encrypted store through public Nostr relays (NIP-78, kind 30078).
+
+Two layers of encryption:
+- inside, the store file itself (derived_store.seal(): "ZENC" header, AES-256-GCM with
+  the store key);
+- outside, NIP-44 v2 to the event's own public key, so relays see neither the ZENC
+  header nor the master password fingerprint, and the size is padded. NIP-44 is applied
+  to the file's raw bytes (no inner base64): the payload has the standard NIP-44 v2
+  format, but its plaintext is binary, so a generic NIP-44 library needs its byte-level
+  functions to read it.
+
+The event key: the 32-byte sync secret (the card's derivation of the master password
+with the salt "data-sync-v1") goes through HKDF (slot_key) to give a secp256k1 private
+key. Its x-only public key names the blob; only the card holder can sign a new version.
+
+The d tag is empty (the protocol default), so nothing in the event names the
+application. Kind 30078 is addressable: relays keep the newest event per (pubkey, kind,
+d tag), so put() replaces the previous version in one signed event. Relays promise
+nothing, so put() writes to several relays and get() reads them all and keeps the
+newest valid event.
+
+Needs the optional dependencies coincurve and websockets (pip install '.[sync]').
+"""
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import logging
+import os
+import time
+from typing import Iterable, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.snort.social",
+                  "wss://nostr.mom", "wss://relay.nostr.net"]
+KIND = 30078
+D_TAG = ""
+SLOT = "default"
+TIMEOUT = 5.0
+MAX_EVENT_BYTES = 256 * 1024  # accepted from relays
+# Largest blob published: strfry (used by many relays) refuses events over 65536 bytes of
+# JSON by default. A 40960-byte plaintext pads to 40960 and gives an event of about 55 KB;
+# the next padding size (49152) would not fit.
+MAX_SYNC_BLOB = 40960
+
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141  # secp256k1 order
+
+
+def available() -> bool:
+    try:
+        import coincurve  # noqa: F401
+        import websockets  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+# ------------------------------------------------------------------ keys
+
+def slot_key(secret: bytes, slot: str = SLOT) -> bytes:
+    """secp256k1 private key of one slot, derived from the sync secret with HKDF-SHA256."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    for ctr in range(256):
+        key = HKDF(hashes.SHA256(), 32, salt=b"nostr-blob/v1", info=f"slot:{slot}:{ctr}".encode()).derive(secret)
+        if 0 < int.from_bytes(key, "big") < _N:
+            return key
+    raise ValueError("cannot derive a slot key")  # probability about 2^-32768
+
+
+def public_key_hex(sk: bytes) -> str:
+    import coincurve
+    return coincurve.PublicKeyXOnly.from_secret(sk).format().hex()
+
+
+def public_key(secret: bytes) -> str:
+    """Public key under which the blob of this sync secret is published."""
+    return public_key_hex(slot_key(secret))
+
+
+# ------------------------------------------------------------- NIP-44 v2
+
+NIP44_VERSION = 2
+NIP44_MAX_PLAINTEXT = 65535  # 2-byte length prefix (extended 6-byte prefix: decrypted, never produced)
+_EXTENDED_THRESHOLD = 65536
+
+
+def conversation_key(sk: bytes, pub_hex: str) -> bytes:
+    import coincurve
+    if len(sk) != 32 or not 0 < int.from_bytes(sk, "big") < _N:
+        raise ValueError("invalid private key")
+    shared_x = coincurve.PublicKey(b"\x02" + bytes.fromhex(pub_hex)).multiply(sk).format()[1:33]
+    return hmac.new(b"nip44-v2", shared_x, hashlib.sha256).digest()  # HKDF-extract
+
+
+def message_keys(conv_key: bytes, nonce: bytes) -> Tuple[bytes, bytes, bytes]:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+    if len(conv_key) != 32 or len(nonce) != 32:
+        raise ValueError("invalid conversation key or nonce")
+    keys = HKDFExpand(hashes.SHA256(), 76, info=nonce).derive(conv_key)
+    return keys[:32], keys[32:44], keys[44:]  # chacha key, chacha nonce, hmac key
+
+
+def calc_padded_len(n: int) -> int:
+    if n <= 32:
+        return 32
+    next_power = 1 << (n - 1).bit_length()
+    chunk = 32 if next_power <= 256 else next_power // 8
+    return chunk * ((n - 1) // chunk + 1)
+
+
+def _chacha20(key: bytes, nonce12: bytes, data: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+    return Cipher(algorithms.ChaCha20(key, b"\x00\x00\x00\x00" + nonce12), mode=None).encryptor().update(data)
+
+
+def nip44_encrypt_bytes(conv_key: bytes, data: bytes, nonce: Optional[bytes] = None) -> str:
+    if not 1 <= len(data) <= NIP44_MAX_PLAINTEXT:
+        raise ValueError("NIP-44 plaintext must be 1 to 65535 bytes")
+    nonce = nonce if nonce is not None else os.urandom(32)
+    chacha_key, chacha_nonce, hmac_key = message_keys(conv_key, nonce)
+    padded = len(data).to_bytes(2, "big") + data + bytes(calc_padded_len(len(data)) - len(data))
+    ciphertext = _chacha20(chacha_key, chacha_nonce, padded)
+    mac = hmac.new(hmac_key, nonce + ciphertext, hashlib.sha256).digest()
+    return base64.b64encode(bytes([NIP44_VERSION]) + nonce + ciphertext + mac).decode("ascii")
+
+
+def nip44_decrypt_bytes(conv_key: bytes, payload: str) -> bytes:
+    if not payload or payload[0] == "#":
+        raise ValueError("unknown NIP-44 version")
+    if len(payload) < 132:
+        raise ValueError("invalid NIP-44 payload size")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("invalid base64") from None
+    if len(raw) < 99:
+        raise ValueError("invalid NIP-44 data size")
+    if raw[0] != NIP44_VERSION:
+        raise ValueError(f"unknown NIP-44 version {raw[0]}")
+    nonce, ciphertext, mac = raw[1:33], raw[33:-32], raw[-32:]
+    chacha_key, chacha_nonce, hmac_key = message_keys(conv_key, nonce)
+    if not hmac.compare_digest(mac, hmac.new(hmac_key, nonce + ciphertext, hashlib.sha256).digest()):
+        raise ValueError("invalid MAC")
+    padded = _chacha20(chacha_key, chacha_nonce, ciphertext)
+    length, prefix = int.from_bytes(padded[:2], "big"), 2
+    if length == 0:  # extended prefix (NIP-44 revision of June 2026)
+        length, prefix = int.from_bytes(padded[2:6], "big"), 6
+        if length < _EXTENDED_THRESHOLD:
+            raise ValueError("invalid padding")
+    data = padded[prefix:prefix + length]
+    if len(data) != length or len(padded) != prefix + calc_padded_len(length):
+        raise ValueError("invalid padding")
+    return data
+
+
+def nip44_encrypt(conv_key: bytes, plaintext: str, nonce: Optional[bytes] = None) -> str:
+    return nip44_encrypt_bytes(conv_key, plaintext.encode("utf-8"), nonce)
+
+
+def nip44_decrypt(conv_key: bytes, payload: str) -> str:
+    return nip44_decrypt_bytes(conv_key, payload).decode("utf-8")
+
+
+# ---------------------------------------------------------------- events
+
+def _event_id(ev: dict) -> bytes:
+    return hashlib.sha256(json.dumps([0, ev["pubkey"], ev["created_at"], ev["kind"], ev["tags"], ev["content"]],
+                                     separators=(",", ":"), ensure_ascii=False).encode("utf-8")).digest()
+
+
+def sign_event(sk: bytes, content: str, created_at: Optional[int] = None) -> dict:
+    import coincurve
+    ev = {"pubkey": public_key_hex(sk), "created_at": int(created_at if created_at is not None else time.time()),
+          "kind": KIND, "tags": [["d", D_TAG]], "content": content}
+    event_id = _event_id(ev)
+    ev["id"] = event_id.hex()
+    ev["sig"] = coincurve.PrivateKey(sk).sign_schnorr(event_id, os.urandom(32)).hex()
+    return ev
+
+
+def verify_event(ev, pubkey: str) -> bool:
+    import coincurve
+    try:
+        d = next((t[1] for t in ev["tags"] if len(t) > 1 and t[0] == "d"), "")  # no d tag means ""
+        if ev["pubkey"] != pubkey or ev["kind"] != KIND or d != D_TAG:
+            return False
+        event_id = _event_id(ev)
+        return event_id.hex() == ev["id"] and coincurve.PublicKeyXOnly(bytes.fromhex(pubkey)).verify(
+            bytes.fromhex(ev["sig"]), event_id)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _connect(url: str):
+    import websockets
+    return websockets.connect(url, open_timeout=TIMEOUT, close_timeout=1, max_size=MAX_EVENT_BYTES)
+
+
+async def _publish(url: str, ev: dict) -> bool:
+    try:
+        async with _connect(url) as ws:
+            await ws.send(json.dumps(["EVENT", ev]))
+            while True:
+                msg = json.loads(await asyncio.wait_for(ws.recv(), TIMEOUT))
+                if msg[0] == "OK" and msg[1] == ev["id"]:
+                    if not msg[2]:
+                        logger.info("relay %s refused the event: %s", url, msg[3] if len(msg) > 3 else "")
+                    return bool(msg[2])
+    except Exception as exc:
+        logger.info("relay %s: publish failed: %r", url, exc)
+        return False
+
+
+async def _query(url: str, pubkey: str) -> List[dict]:
+    # The key is dedicated to this blob: author and kind are enough, and some relays
+    # handle an empty "#d" filter badly. verify_event() checks the d tag.
+    flt = {"authors": [pubkey], "kinds": [KIND], "limit": 5}
+    out = []
+    try:
+        async with _connect(url) as ws:
+            await ws.send(json.dumps(["REQ", "sk", flt]))
+            while True:
+                msg = json.loads(await asyncio.wait_for(ws.recv(), TIMEOUT))
+                if msg[0] == "EVENT" and len(msg) >= 3:
+                    out.append(msg[2])
+                elif msg[0] in ("EOSE", "CLOSED"):
+                    await ws.send(json.dumps(["CLOSE", "sk"]))
+                    return out
+    except Exception as exc:
+        logger.info("relay %s: query failed: %r", url, exc)
+        return out
+
+
+# ------------------------------------------------------------ public API
+
+async def put_async(secret: bytes, blob: bytes, relays: Iterable[str], created_at: Optional[int] = None) -> int:
+    """Publish the blob; returns the number of relays that accepted it. Raises ValueError if
+    the blob is larger than MAX_SYNC_BLOB."""
+    if len(blob) > MAX_SYNC_BLOB:
+        raise ValueError(f"store too large to sync: {len(blob)} bytes, at most {MAX_SYNC_BLOB}")
+    sk = slot_key(secret)
+    pk = public_key_hex(sk)
+    ev = sign_event(sk, nip44_encrypt_bytes(conversation_key(sk, pk), blob), created_at)
+    results = await asyncio.gather(*(_publish(r, ev) for r in relays))
+    return sum(results)
+
+
+async def get_async(secret: bytes, relays: Iterable[str]) -> Optional[Tuple[bytes, int]]:
+    """Newest blob that verifies and decrypts, with its created_at; None if no relay has one."""
+    sk = slot_key(secret)
+    pk = public_key_hex(sk)
+    found = [e for lst in await asyncio.gather(*(_query(r, pk) for r in relays))
+             for e in lst if verify_event(e, pk)]
+    conv_key = conversation_key(sk, pk)
+    # newest first; on equal times relays keep the lowest id (NIP-01)
+    for ev in sorted(found, key=lambda e: (-e["created_at"], e["id"])):
+        try:
+            return nip44_decrypt_bytes(conv_key, ev["content"]), ev["created_at"]
+        except ValueError as exc:
+            logger.warning("sync event %s cannot be decrypted: %s", ev["id"], exc)
+    return None
+
+
+def put(secret: bytes, blob: bytes, relays: Iterable[str], created_at: Optional[int] = None) -> int:
+    return asyncio.run(put_async(secret, blob, list(relays), created_at))
+
+
+def get(secret: bytes, relays: Iterable[str]) -> Optional[Tuple[bytes, int]]:
+    return asyncio.run(get_async(secret, list(relays)))
