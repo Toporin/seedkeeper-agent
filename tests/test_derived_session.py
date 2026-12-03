@@ -141,6 +141,28 @@ def test_derived_entry_replaced_by_card_entry(unlocked, card, ui):
     assert isinstance(entry["sid"], int)
     relock(unlocked)
     assert len(unlocked.find_logins(URL, None)) == 1
+    # the derived entry is kept as deleted, with a higher counter, so that sync does not bring it back
+    fp = masters(card)[0].fingerprint
+    record = unlocked.derived.stores[fp].record("example.com", "alice")
+    assert record.deleted and record.counter == 1
+    assert unlocked.list_derived_accounts()[0].entries == []
+    # a new derived password for this login goes on from that counter
+    ui.generator = derived()
+    unlocked.generate_password(URL, "alice", "t")
+    request = ui.generator_requests[-1]
+    assert (request.counter, request.existing) == (2, False)
+
+
+def test_counter_must_go_up(unlocked, card, ui):
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    ui.generator = derived(counter=0, length=20)  # the same counter with another length
+    with pytest.raises(AgentError) as error:
+        unlocked.generate_password(URL, "alice", "t")
+    assert "counter above 0" in error.value.message
+    assert ui.notifications[-1][0] == "Derived password not generated"
+    ui.generator = derived(counter=0)  # the same password again is allowed
+    assert unlocked.generate_password(URL, "alice", "t") == expected(card, "example.com", "alice")
 
 
 def test_derived_fill_asks_approval_and_is_rate_limited(unlocked, ui, clock):
@@ -262,6 +284,100 @@ def test_sync_merges_and_publishes(unlocked, card, ui, monkeypatch):
     remote.clear()
     unlocked.sync_store(fp, store_key, sync_key, unlocked._generation - 1)
     assert published == []
+
+
+def sync_setup(unlocked, monkeypatch):
+    """Fake relays: returns (remote copies by sync key, published events)."""
+    remote, published = {}, []
+    monkeypatch.setattr(nostr_sync, "available", lambda: True)
+    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: remote.get(key))
+
+    def put(key, blob, relays, created_at=None):
+        published.append((key, blob, created_at))
+        remote[key] = (blob, created_at)
+        return len(relays)
+    monkeypatch.setattr(nostr_sync, "put", put)
+    return remote, published
+
+
+def test_sync_now(unlocked, card, ui, monkeypatch):
+    remote, published = sync_setup(unlocked, monkeypatch)
+    assert not unlocked.config.settings["nostr_sync"]  # no automatic sync by default
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    assert published == []
+
+    unlocked.show_sync()
+    [report] = ui.sync_reports
+    fp = masters(card)[0].fingerprint
+    assert report.error == "" and report.conflicts == []
+    assert report.lines == [f"Master password {fp}: 1 account; no copy on the relays yet; "
+                            "published to 5 of 5 relays."]
+    assert any("Fetching" in p for p in ui.sync_progress) and any("Publishing" in p for p in ui.sync_progress)
+    store_key, sync_key = unlocked.derived.store_keys[fp], unlocked.derived.sync_keys[fp]
+    assert derived_store.unseal(fp, store_key, published[0][1]) == unlocked.derived.stores[fp]
+
+    # another device changed alice with the same counter, deleted nothing, and added bob
+    other = derived_store.unseal(fp, store_key, remote[sync_key][0])
+    other.put(DerivedEntry("example.com", "alice", 0, 7))  # '["alice"]' > '["alice",0,7]' (']' > ',')
+    other.put(DerivedEntry("example.com", "bob"))
+    remote[sync_key] = (derived_store.seal(other, store_key), 2_000_000_000)
+    unlocked.show_sync()
+    report = ui.sync_reports[-1]
+    assert report.lines == [f"Master password {fp}: 2 accounts; 1 received from the relays; "
+                            "published to 5 of 5 relays."]
+    assert report.conflicts == ["example.com, login 'alice', counter 0: kept the version of this computer "
+                                "(16 characters, a-z A-Z 0-9 symbols) rather than 16 characters, a-z A-Z 0-9."]
+    assert unlocked.derived.stores[fp].get("example.com", "alice").ptype == 15
+    assert published[-1][2] == 2_000_000_001
+    # nothing is remembered about the conflict, and the relays now have the merged copy
+    unlocked.show_sync()
+    assert ui.sync_reports[-1].conflicts == [] and len(published) == 2
+    assert ui.sync_reports[-1].lines[0].endswith("the relays are up to date.")
+
+
+def test_sync_now_publishes_deletions(unlocked, card, ui, monkeypatch):
+    remote, published = sync_setup(unlocked, monkeypatch)
+    ui.generator = derived()
+    unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
+    unlocked.show_sync()
+    eid = unlocked.find_logins(URL, None)[0]["sid"]
+    unlocked.save_login(URL, "alice", "typed by hand", eid, "t")  # now a card entry
+    unlocked.show_sync()
+    fp = masters(card)[0].fingerprint
+    copy = derived_store.unseal(fp, unlocked.derived.store_keys[fp], published[-1][1])
+    assert copy.get("example.com", "alice") is None and copy.record("example.com", "alice").deleted
+    assert len(published) == 2
+
+
+def test_sync_now_needs_card_packages_and_master_password(unlocked, card, ui, monkeypatch):
+    sync_setup(unlocked, monkeypatch)
+    unlocked.show_sync()
+    assert "no master password on the card" in ui.sync_reports[-1].error
+
+    monkeypatch.setattr(nostr_sync, "available", lambda: False)
+    unlocked.show_sync()
+    assert "optional packages" in ui.sync_reports[-1].error
+    monkeypatch.setattr(nostr_sync, "available", lambda: True)
+
+    unlocked.lock("test")
+    requested = []
+    monkeypatch.setattr(unlocked, "request_unlock", lambda requester, force=False: requested.append(requester))
+    unlocked.show_sync()
+    assert "locked" in ui.sync_reports[-1].error and requested == ["Sync login databases"]
+
+    card.remove()
+    unlocked.poll()
+    unlocked.show_sync()
+    assert "No Seedkeeper card found" in ui.sync_reports[-1].error
+
+
+def test_sync_window_cancelled(unlocked, ui, monkeypatch):
+    remote, published = sync_setup(unlocked, monkeypatch)
+    ui.accept = False
+    unlocked.show_sync()
+    assert ui.sync_reports == [] and published == []
+    assert ui.confirmations[-1][0] == "Sync login databases"
 
 
 def test_list_derived_accounts(unlocked, card, ui):

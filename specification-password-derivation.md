@@ -177,24 +177,34 @@ key (`slot_key`, section 7.1): `1cafe9baa1a09e564834e73f191679407af66b6cff6f1599
 ### 6.1 In memory
 
 Per master password fingerprint, a `DerivedStore`: `{domain: {login: DerivedEntry(domain, login, counter, type,
-length)}}`. A page is looked up by its candidate keys (its host and each parent domain, with and without the
+length, deleted)}}`. A page is looked up by its candidate keys (its host and each parent domain, with and without the
 port), then every candidate entry goes through the same matching rules as standard passwords
 (`matching.match_entry`: subdomains of the entry's domain match, never the reverse; port must match; `http:` pages
-are manual only). Several logins per domain are supported, each with its own counter, type and length. The stores
-and the keys derived from the card are dropped when the card is locked.
+are manual only). Several logins per domain are supported, each with its own counter, type and length. Deleted
+entries (section 6.2) are kept in the store but never listed, matched or filled. The stores and the keys derived
+from the card are dropped when the card is locked.
 
 ### 6.2 Serialization
 
 zlib (level 9) of compact UTF-8 JSON (no spaces, domains and logins sorted):
 
 ```json
-{"v":1,"d":{"example.com":[["alice@example.com"],["bob",2,0]]}}
+{"v":1,"d":{"example.com":[["alice@example.com"],["bob",2,0],["carol",3,15,16,1]]}}
 ```
 
-Each entry is `[login, counter, type, length]`, and trailing values equal to their default (counter 0, type 15,
-length 16, or 12 words when type is 0) are left out. Above: alice uses counter 0 and a 16-character password with
-all sets; bob a 12-word BIP39 mnemonic with counter 2. That example is 61 bytes once compressed. A reader rejects
-the whole store if `v` is not 1 or any entry is invalid (section 5.1); a store is never partially loaded.
+Each entry is `[login, counter, type, length, deleted]`, and trailing values equal to their default (counter 0,
+type 15, length 16 or 12 words when type is 0, deleted 0) are left out. Above: alice uses counter 0 and a
+16-character password with all sets; bob a 12-word BIP39 mnemonic with counter 2; carol was deleted. A reader
+rejects the whole store if `v` is not 1 or any entry is invalid (section 5.1; `deleted` must be the number 0 or 1);
+a store is never partially loaded.
+
+- **Deleted entries.** `deleted` = 1 marks an entry that was deleted (replaced by a card entry, or by a derived
+  entry with another login). The record is kept, so that merging with an older copy (section 7.4) does not bring
+  the entry back. Its type and length are those it had; they are not used.
+- **The counter goes up on every change.** A new password for a login, a change of type or length, and a deletion
+  each give the record a counter higher than the one stored, deleted or not: the generator proposes the next
+  counter, refuses a counter that is not higher (unless the parameters are exactly the stored ones, which gives the
+  same password), and a deletion adds 1. So a record with a higher counter is always the more recent one.
 
 ### 6.3 File format
 
@@ -218,7 +228,8 @@ only the magic as associated data, which left the fingerprint unauthenticated.
 
 ## 7. Synchronization over Nostr
 
-Off by default (`"nostr_sync": false` in `config.json`); needs the optional dependencies coincurve and websockets
+Started by the user from the tray menu (**Sync login databases...**); automatic sync is off by default
+(`"nostr_sync": false` in `config.json`). Needs the optional dependencies coincurve and websockets
 (`pip install '.[sync]'`). Relays: `nostr_relays`, by default `relay.damus.io`, `nos.lol`, `relay.snort.social`,
 `nostr.mom`, `relay.nostr.net`.
 
@@ -270,17 +281,35 @@ content = NIP-44 v2 payload, encrypted from sk to its own public key, of the raw
   least one accepts it.
 - Size: at most `MAX_SYNC_BLOB` = 40,960 bytes of store file. strfry, which many relays run, refuses events over
   65,536 bytes of JSON by default. A 40,960-byte plaintext gives an event of about 55 KB; the next padding size
-  (49,152) would not fit. A larger store is not published and the agent logs it. That is roughly 2,000 logins:
-  about 15–20 bytes each once compressed.
+  (49,152) would not fit. A larger store is not published and the agent reports it. That is several thousand
+  logins: about 9 bytes each once compressed, measured on generated domains and logins.
 
-When it runs: after unlock for each master password in use, and after each change of a store, in a background
-thread. One sync is: fetch; if a remote copy exists, decrypt it and **merge** it into the local store; save the
-local file if it changed; publish the local store unless the relays already have exactly it.
+When it runs:
+- **Manually**, from the tray menu item **Sync login databases...**. Its window explains what will be sent (the
+  encrypted database, with only the domains and logins and the parameters needed to derive each password; never a
+  password, not even encrypted) and lists the relays. **Cancel** is the default button; **Sync** starts the
+  synchronization of the store of each master password in use on the card (section 8, Unlock), with its progress
+  shown in the window, then a summary per master password and any conflicts. The card must be inserted and
+  unlocked: otherwise the window says so (and opens the PIN window if the card is locked), and Sync can be clicked
+  again.
+- **Automatically**, only with `"nostr_sync": true`: after unlock for each master password in use, and after each
+  change of a store, in a background thread. The outcome, conflicts included, is only logged.
 
-Merge rule: union of entries by (domain, login); for a login present on both sides the higher counter wins (the
-counter only grows when the password is changed); on equal counters the local entry is kept. Removals are not
-propagated (an entry removed on one device comes back from another one). A remote copy that cannot be read (for
-example written by a newer version) is never overwritten.
+One sync is: fetch; if a remote copy exists, decrypt it and **merge** it into the local store; save the local file
+if it changed; publish the local store unless the relays already have exactly it.
+
+Merge rule, per (domain, login), deleted records included:
+- present on one side only: kept;
+- different counters: the higher counter wins (section 6.2: every change raises it);
+- equal counters and different records: a **conflict** (the login was changed on two devices before they synced).
+  The larger serialized record wins: the compact JSON of each entry (`[login, counter, type, length, deleted]`
+  without the trailing defaults, as in section 6.2), compared as UTF-8 bytes. For example `["bob",1,7]` wins over
+  `["bob",1,15,20]` (`7` > `1`), and `["bob",1]` over `["bob",1,15,16,1]` (`]` > `,`). Every device makes the same
+  choice, so all copies converge.
+
+The sync window lists each conflict (domain, login, the version kept and the one dropped) and advises to reset the
+password on the site and generate a new one if the site refuses it. Nothing about conflicts is stored. A remote copy
+that cannot be read (for example written by a newer version) is never overwritten.
 
 ### 7.5 Privacy
 
@@ -298,14 +327,16 @@ self-contained.
 
 ### Unlock
 List headers, index standard passwords, then for each `0x91` secret with a store file: derive the store key,
-open the file. With sync on, also the dedicated master password, and derive the sync keys. Failures are reported
-but do not prevent the unlock.
+open the file. With automatic sync on, also the dedicated master password, and derive the sync keys. Failures are
+reported but do not prevent the unlock. The master passwords **in use** are those with a store file, plus the
+dedicated one.
 
 ### `generate-password`
 With a `url` (and the card unlocked and the browser associated), the agent opens its generator window:
 random or derived; for derived, the login (pre-filled from the page), counter, type and length. If the dedicated
 store already has an entry for this domain and login, the counter proposed is the next one and the type and length
-are the saved ones. Choosing derived creates the dedicated master password if needed, opens its store, derives the
+are the saved ones; after a deleted entry, the counter proposed is also the next one. A counter that is not higher
+than the stored one is refused unless all parameters are those stored (section 6.2). Choosing derived creates the dedicated master password if needed, opens its store, derives the
 password (rate-limited like an export) and remembers it as **pending** (SHA-256 of the password, parameters) for 30
 minutes, in memory. Without a `url`, or for a random password, the reply is a random password as before.
 
@@ -313,7 +344,8 @@ minutes, in memory. Without a `url`, or for a random password, the reply is a ra
 If the submitted password is a pending derived password for the same domain and login, the save window asks how
 to keep it: **derived** (only the parameters, in the store file: no card memory used) or **standard** (a Password
 secret on the card). Any other password is saved on the card as before. Updating an entry (`uuid` given)
-replaces it whichever way the old and new ones are stored: card secret deleted, or derived entry removed.
+replaces it whichever way the old and new ones are stored: card secret deleted, or derived entry marked deleted
+(section 6.2).
 
 ### `get-logins`
 Standard and derived entries together. A derived entry has `uuid` `d-<fingerprint>-<16 hex>` (the first 16 hex

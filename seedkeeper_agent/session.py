@@ -18,7 +18,7 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Union
 
 from . import derivation, derived_store, matching, nostr_sync
@@ -27,10 +27,10 @@ from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent,
 from .config import Config
 from .constants import EXPORT_ALLOWED, SECRET_TYPE_PASSWORD, ErrorCode
 from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, MasterPassword, entry_id
-from .derived_store import DerivedEntry, StoreError
+from .derived_store import Conflict, DerivedEntry, StoreError
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
-from .ui import DerivedAccounts, GeneratorRequest, UserInterface
+from .ui import DerivedAccounts, GeneratorRequest, SyncReport, UserInterface
 
 logger = logging.getLogger(__name__)
 audit = logging.getLogger("seedkeeper_agent.audit")
@@ -89,6 +89,45 @@ class PendingDerived:
     fingerprint: str
     entry: DerivedEntry
     digest: bytes  # SHA-256 of the password
+
+
+@dataclass
+class SyncOutcome:
+    """Result of the synchronization of one master password's database."""
+    found: bool = False  # a readable copy was on the relays
+    taken: int = 0  # entries added or replaced from it
+    conflicts: List[Conflict] = field(default_factory=list)
+    entries: int = 0
+    up_to_date: bool = False  # the relays already had the merged database
+    published: int = 0
+    relays: int = 0
+    error: str = ""
+
+    def describe(self) -> str:
+        parts = [f"{self.entries} account{'s' if self.entries != 1 else ''}"]
+        if not self.found and not self.error:
+            parts.append("no copy on the relays yet")
+        if self.taken:
+            parts.append(f"{self.taken} received from the relays")
+        if self.up_to_date:
+            parts.append("the relays are up to date")
+        elif self.published:
+            parts.append(f"published to {self.published} of {self.relays} relays")
+        if self.error:
+            parts.append(self.error)
+        return "; ".join(parts) + "."
+
+
+def _describe_conflict(conflict: Conflict) -> str:
+    def params(e: DerivedEntry) -> str:
+        if e.deleted:
+            return "deleted"
+        return f"{derivation.describe_length(e.ptype, e.length)}, {derivation.describe_type(e.ptype)}"
+    kept = conflict.kept
+    other = conflict.remote if kept is conflict.local else conflict.local
+    source = "this computer" if kept is conflict.local else "the relays"
+    return (f"{conflict.local.domain}, login '{conflict.local.login or '(none)'}', counter {kept.counter}: "
+            f"kept the version of {source} ({params(kept)}) rather than {params(other)}.")
 
 
 def _derived_name(entry: DerivedEntry) -> str:
@@ -417,15 +456,17 @@ class Session:
         self.card_id()
         domain = matching.compact_domain(url)
         dedicated = self.derived.dedicated()
-        existing = None
+        store = None
         if dedicated is not None and dedicated.derivable:
             try:
-                existing = self._open_store(dedicated.fingerprint).get(domain, login)
+                store = self._open_store(dedicated.fingerprint)
             except CardError as exc:
                 raise self._handle_card_failure(exc) from exc
+        record = store.record(domain, login) if store is not None else None  # deleted or not
+        existing = record if record is not None and not record.deleted else None
         request = GeneratorRequest(
             requester=requester, domain=domain, login=login,
-            counter=existing.counter + 1 if existing else 0,
+            counter=record.counter + 1 if record else 0,  # every change raises the counter
             ptype=existing.ptype if existing else derivation.DEFAULT_TYPE,
             length=existing.length if existing else derivation.DEFAULT_PASSWORD_LENGTH,
             existing=existing is not None, master_exists=dedicated is not None)
@@ -442,9 +483,16 @@ class Session:
 
         master = self._dedicated_master()
         try:
-            self._open_store(master.fingerprint)  # fail now rather than when saving
+            store = self._open_store(master.fingerprint)  # fail now rather than when saving
         except CardError as exc:
             raise self._handle_card_failure(exc) from exc
+        record = store.record(domain, entry.login)
+        if record is not None and entry.counter <= record.counter and entry != record:
+            # A lower or equal counter would lose the merge with the other devices' copies
+            message = (f"Counter {record.counter} was already used for '{entry.login}' on {domain}: "
+                       f"choose a counter above {record.counter}.")
+            self.ui.notify("Derived password not generated", message)
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, message)
         password = self._derived_password(master.fingerprint, entry)
         now = self._clock()
         self._pending = [p for p in self._pending if now - p.time < PENDING_DERIVED_LIFETIME
@@ -529,14 +577,28 @@ class Session:
                          name=f"sync-{fingerprint}", daemon=True).start()
 
     def sync_store(self, fingerprint: str, store_key: bytes, sync_key: bytes, generation: int) -> None:
+        """Automatic sync (setting nostr_sync), in a background thread: the outcome is logged."""
+        outcome = self._sync_one(fingerprint, store_key, sync_key, generation)
+        for conflict in outcome.conflicts:
+            logger.warning("sync of %s: %s/%s changed on two devices with counter %d; kept %s", fingerprint,
+                           conflict.local.domain, conflict.local.login, conflict.local.counter,
+                           conflict.kept.to_list())
+        if outcome.error:
+            logger.error("sync of %s: %s", fingerprint, outcome.error)
+
+    def _sync_one(self, fingerprint: str, store_key: bytes, sync_key: bytes, generation: int,
+                  progress: Callable[[str], None] = lambda text: None) -> "SyncOutcome":
         """Fetch the newest copy from the relays, merge it, save, and publish the result if the
-        relays do not have it yet. Runs in a background thread."""
+        relays do not have it yet. Network and store errors end up in the outcome."""
+        outcome = SyncOutcome()
         relays = list(self.config.settings["nostr_relays"])
+        progress(f"Fetching the database from {len(relays)} Nostr relays...")
         try:
             remote = nostr_sync.get(sync_key, relays)
-        except Exception:
+        except Exception as exc:
             logger.exception("sync of %s: fetch failed", fingerprint)
-            return
+            outcome.error = f"Cannot fetch from the relays: {exc}"
+            return outcome
         remote_store, remote_time = None, 0
         if remote is not None:
             blob, remote_time = remote
@@ -544,33 +606,108 @@ class Session:
                 remote_store = derived_store.unseal(fingerprint, store_key, blob)
             except StoreError as exc:
                 # e.g. written by a newer version: never overwrite it
-                logger.error("sync of %s: the copy on the relays cannot be read (%s); not published", fingerprint, exc)
-                return
+                outcome.error = f"The copy on the relays cannot be read ({exc}); it was left unchanged."
+                return outcome
+        outcome.found = remote_store is not None
         with self.derived.lock:
             if generation != self._generation:
-                return  # locked meanwhile
+                outcome.error = "The card was locked during the synchronization."
+                return outcome
             local = self.derived.stores.get(fingerprint)
             if local is None or fingerprint in self.derived.unreadable:
-                return
-            if remote_store is not None and local.merge(remote_store):
-                self.derived.save(fingerprint)
-                audit.info("sync of %s: merged entries from the relays (%d entries)", fingerprint, len(local))
+                outcome.error = "The local database cannot be read."
+                return outcome
+            if remote_store is not None:
+                progress("Merging with the local database...")
+                merge = local.merge(remote_store)
+                outcome.taken, outcome.conflicts = merge.taken, merge.conflicts
+                if merge.changed:
+                    try:
+                        self.derived.save(fingerprint)
+                    except (OSError, StoreError) as exc:
+                        outcome.error = f"Cannot save the merged database: {exc}"
+                        return outcome
+                    audit.info("sync of %s: merged %d entries from the relays", fingerprint, merge.taken)
+            outcome.entries = len(local)
             if remote_store == local:
-                return
+                outcome.up_to_date = True
+                return outcome
             blob = derived_store.seal(local, store_key)
         if len(blob) > nostr_sync.MAX_SYNC_BLOB:
-            logger.warning("sync of %s: store too large to sync (%d bytes, at most %d); not published",
-                           fingerprint, len(blob), nostr_sync.MAX_SYNC_BLOB)
-            return
+            outcome.error = (f"The database is too large to publish ({len(blob)} bytes, "
+                             f"at most {nostr_sync.MAX_SYNC_BLOB}).")
+            return outcome
+        progress(f"Publishing the database to {len(relays)} Nostr relays...")
         try:
             accepted = nostr_sync.put(sync_key, blob, relays, created_at=max(int(time.time()), remote_time + 1))
-        except Exception:
+        except Exception as exc:
             logger.exception("sync of %s: publish failed", fingerprint)
-            return
+            outcome.error = f"Cannot publish to the relays: {exc}"
+            return outcome
+        outcome.published, outcome.relays = accepted, len(relays)
         if accepted:
             logger.info("sync of %s: published to %d of %d relays", fingerprint, accepted, len(relays))
         else:
-            logger.warning("sync of %s: no relay accepted the update", fingerprint)
+            outcome.error = "No relay accepted the update."
+        return outcome
+
+    def show_sync(self) -> None:
+        """Tray menu "Sync login databases...": the sync window runs sync_now() if the user
+        confirms."""
+        self.ui.show_sync(list(self.config.settings["nostr_relays"]), self.sync_now)
+
+    def sync_now(self, progress: Callable[[str], None]) -> SyncReport:
+        """Synchronize, through the Nostr relays, the database of each master password on the
+        card that is in use. Called from the sync window, in a worker thread."""
+        try:
+            return self._sync_now(progress)
+        except AgentError as exc:
+            return SyncReport(error=exc.message)
+        except Exception as exc:  # shown in the window rather than lost in a thread
+            logger.exception("sync failed")
+            return SyncReport(error=f"Synchronization failed: {exc}")
+
+    def _sync_now(self, progress: Callable[[str], None]) -> SyncReport:
+        if not nostr_sync.available():
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, "Synchronization needs the optional packages coincurve and "
+                                                      "websockets: pip install 'seedkeeper-agent[sync]'.")
+        if self.state == STATE_NO_CARD:
+            raise AgentError(ErrorCode.DATABASE_NOT_OPENED, "No Seedkeeper card found. Insert your card in the "
+                                                            "reader, unlock it, then click Sync again.")
+        if not self.unlocked:
+            self.request_unlock("Sync login databases", force=True)
+            raise AgentError(ErrorCode.DATABASE_NOT_OPENED, "The Seedkeeper card is locked. Enter its PIN in the "
+                                                            "window that opened, then click Sync again.")
+        generation = self._generation
+        fingerprints = self.derived.fingerprints_in_use()
+        if not fingerprints:
+            raise AgentError(ErrorCode.NO_LOGINS_FOUND, "There is no master password on the card yet. It is "
+                                                        "created the first time you choose a derived password "
+                                                        "in the password generator.")
+        report = SyncReport()
+        for fp in fingerprints:
+            master = self.derived.masters[fp]
+            name = f"Master password {fp}"
+            if not master.derivable:
+                report.lines.append(f"{name}: skipped, its export rights do not allow derivation.")
+                continue
+            progress(f"{name}: deriving the keys on the card...")
+            try:
+                self._open_store(fp)
+                sync_key = self._sync_key(fp)
+            except CardError as exc:
+                raise self._handle_card_failure(exc) from exc
+            except AgentError as exc:
+                report.lines.append(f"{name}: {exc.message}")
+                continue
+            self.touch()
+            outcome = self._sync_one(fp, self.derived.store_keys[fp], sync_key, generation,
+                                     lambda text: progress(f"{name}: {text}"))
+            report.lines.append(f"{name}: {outcome.describe()}")
+            for conflict in outcome.conflicts:
+                report.conflicts.append(_describe_conflict(conflict))
+            audit.info("sync of %s from the tray: %s", fp, outcome.describe())
+        return report
 
     # ---------------------------------------------------------------- lookups
 

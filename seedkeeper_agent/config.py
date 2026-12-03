@@ -29,7 +29,8 @@ DEFAULT_SETTINGS = {
     "export_burst_window_seconds": 300,
     "password_generator_length": 24,
     "shim_autostart_agent": True,
-    # Share the parameters of derived passwords through Nostr relays (needs '.[sync]')
+    # Also sync the derived passwords file automatically through Nostr relays (needs '.[sync]');
+    # the tray menu "Sync login databases..." works either way
     "nostr_sync": False,
     "nostr_relays": list(DEFAULT_RELAYS),
 }

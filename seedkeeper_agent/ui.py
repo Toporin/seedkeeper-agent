@@ -10,7 +10,7 @@ import logging
 import os
 import select
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,36 @@ class DerivedAccounts:
     label: str
     entries: list  # DerivedEntry, sorted by domain and login
     error: str = ""  # e.g. the file cannot be read
+
+
+@dataclass
+class SyncReport:
+    """Result of "Sync login databases..." (tray menu)."""
+    lines: List[str] = field(default_factory=list)  # one per master password
+    conflicts: List[str] = field(default_factory=list)  # entries changed on two devices with the same counter
+    error: str = ""  # nothing was synchronized, e.g. no card
+
+
+SYNC_TITLE = "Sync login databases"
+SYNC_INFO = (
+    "This sends the database of your derived password accounts to the decentralized Nostr network, and merges "
+    "it with the copy already there, so that your other devices with the same Seedkeeper card can fetch it.\n\n"
+    "The database is encrypted with a key that only your Seedkeeper card can derive. It contains only the "
+    "domain and login of each account, and the counter, length and character sets needed to derive its "
+    "password from the master password stored on the card. No password is ever stored in it, even encrypted.\n\n"
+    "The Seedkeeper card must be inserted in the reader and unlocked.")
+
+
+def describe_sync(report: SyncReport) -> str:
+    if report.error:
+        return report.error
+    text = "\n".join(report.lines)
+    if report.conflicts:
+        text += ("\n\nSome accounts were changed on two devices before they were synchronized. One version "
+                 "of each was kept:\n" + "\n".join(report.conflicts)
+                 + "\nIf a site refuses the password of one of these accounts, reset it on the site and "
+                   "generate a new derived password.")
+    return text
 
 
 @dataclass
@@ -95,6 +125,14 @@ class UserInterface:
             for e in group.entries:
                 logger.info("  %s  %s  counter %d  %s  %s", e.domain, e.login or "(no login)", e.counter,
                             describe_type(e.ptype), describe_length(e.ptype, e.length))
+
+    def show_sync(self, relays: List[str], run: Callable[[Callable[[str], None]], SyncReport]) -> None:
+        """Explain the sync and, if the user accepts, call run(progress) and show its report."""
+        accepted, _ = self.confirm(SYNC_TITLE, SYNC_INFO + "\n\nRelays: " + ", ".join(relays))
+        if not accepted:
+            return
+        report = run(lambda text: logger.info("sync: %s", text))
+        self.notify(SYNC_TITLE, describe_sync(report))
 
     def notify(self, title: str, text: str) -> None:
         logger.info("%s: %s", title, text)
@@ -265,6 +303,8 @@ class ScriptedUserInterface(UserInterface):
         self.generator: Optional[Callable[[GeneratorRequest], Optional[GeneratorChoice]]] = None
         self.generator_requests: List[GeneratorRequest] = []
         self.shown_accounts: List[List[DerivedAccounts]] = []
+        self.sync_reports: List[SyncReport] = []
+        self.sync_progress: List[str] = []
         self.choices = []
         self.pin_requests = []
         self.confirmations = []
@@ -294,6 +334,11 @@ class ScriptedUserInterface(UserInterface):
 
     def show_derived_accounts(self, groups):
         self.shown_accounts.append(groups)
+
+    def show_sync(self, relays, run):
+        self.confirmations.append((SYNC_TITLE, SYNC_INFO, False))
+        if self.accept:
+            self.sync_reports.append(run(self.sync_progress.append))
 
     def notify(self, title, text):
         self.notifications.append((title, text))

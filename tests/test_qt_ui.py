@@ -55,3 +55,42 @@ dialog = DerivedAccountsDialog([])
 print(json.dumps({"tables": len(dialog.tables), "labels": labels(dialog)}))
 """)
     assert result["tables"] == 0 and "no master password" in result["labels"]
+
+
+def test_sync_dialog():
+    result = run_qt("""
+import threading
+from PySide6.QtWidgets import QPushButton
+from seedkeeper_agent.qt_ui import SyncDialog
+from seedkeeper_agent.ui import SyncReport
+release = threading.Event()
+def run(progress):
+    progress("Fetching...")
+    release.wait(10)
+    return SyncReport(lines=["Master password 94e6b209: 2 accounts."], conflicts=["example.com, login 'a': kept"])
+dialog = SyncDialog(["wss://relay.example"], run)
+dialog.show()
+out = {"default": dialog.cancel.isDefault(), "info": labels(dialog)}
+dialog.sync.click()
+deadline = __import__("time").time() + 10
+while dialog.status.text() != "Fetching..." and __import__("time").time() < deadline:
+    app.processEvents()
+out["progress"] = dialog.status.text()
+dialog.reject()  # ignored while the sync runs
+out["visible_while_running"] = dialog.isVisible()
+out["buttons_while_running"] = [dialog.sync.isEnabled(), dialog.cancel.isEnabled()]
+release.set()
+while dialog.running and __import__("time").time() < deadline:
+    app.processEvents()
+out["status"] = dialog.status.text()
+out["result"] = dialog.result.toPlainText()
+out["cancel"] = dialog.cancel.text()
+print(json.dumps(out))
+""")
+    assert result["default"] is True
+    assert "wss://relay.example" in result["info"] and "No password is ever stored" in result["info"]
+    assert result["progress"] == "Fetching..."
+    assert result["visible_while_running"] is True and result["buttons_while_running"] == [False, False]
+    assert "conflicts" in result["status"]
+    assert "2 accounts" in result["result"] and "kept" in result["result"] and "reset it on the site" in result["result"]
+    assert result["cancel"] == "Close"

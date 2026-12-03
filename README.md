@@ -80,7 +80,7 @@ the card computes HMAC-SHA512 of the master password with a salt made of the sit
 agent turns the result into a password string (LessPass rendering) or a BIP39 mnemonic. No card memory is used per
 site; the parameters (domain, login, counter, type, length) are kept in an encrypted file per master password
 (`derived-<fingerprint>.zenc`, AES-256-GCM with a key also derived by the card), and can be shared between computers
-through Nostr relays (`nostr_sync`, off by default, needs `pip install -e '.[sync]'`). On the relays the file is
+through Nostr relays (tray menu **Sync login databases...**, needs `pip install -e '.[sync]'`). On the relays the file is
 encrypted a second time with NIP-44 under a dedicated key: they see a public key, a padded size and update times,
 but not the content or the master password fingerprint.
 
@@ -88,7 +88,11 @@ When the extension's password generator is used on a site, the agent asks for a 
 that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
 master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
 and filled like the others. The tray menu's **List derived password accounts** shows, for each master password on the
-unlocked card, the saved domains and logins with their length, counter and character sets (never the passwords). Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
+unlocked card, the saved domains and logins with their length, counter and character sets (never the passwords).
+**Sync login databases...** explains what is sent, then, if you click Sync, fetches the copy on the Nostr relays,
+merges it with the local file and publishes the result; the card must be inserted and unlocked. A login changed on
+two computers with the same counter before they synced is a conflict: one version is kept, the same on every
+computer, and the window lists it. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
 
 ## Files
 
@@ -114,8 +118,8 @@ Settings (edit `config.json`, restart the agent):
 | `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many successful exports |
 | `password_generator_length` | 24 | `generate-password` |
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
-| `nostr_sync` | false | share the derived passwords file through Nostr relays (needs `.[sync]`) |
-| `nostr_relays` | 5 public relays | relays used by `nostr_sync` |
+| `nostr_sync` | false | also sync the derived passwords file automatically, at unlock and after each change (needs `.[sync]`) |
+| `nostr_relays` | 5 public relays | relays used to sync the derived passwords file |
 
 ## Site matching
 

@@ -76,18 +76,63 @@ def test_merge_keeps_the_higher_counter():
     remote.put(DerivedEntry("example.com", "alice", 5))
     remote.put(DerivedEntry("example.com", "bob", 1, 0, 24))
     remote.put(DerivedEntry("new.org", "dan"))
-    assert local.merge(remote)
+    result = local.merge(remote)
+    assert result.taken == 2 and result.changed and result.conflicts == []
     assert local.get("example.com", "alice").counter == 5
     assert local.get("example.com", "bob") == DerivedEntry("example.com", "bob", 2, 0, 12)
     assert local.get("new.org", "dan") is not None
-    assert not local.merge(remote)
+    assert not local.merge(remote).changed
 
 
-def test_remove():
+def test_remove_keeps_a_deleted_record_with_a_higher_counter():
     store = sample()
     assert store.remove("intranet:8080", "")
-    assert "intranet:8080" not in store.domains
+    assert store.get("intranet:8080", "") is None and store.for_domain("intranet:8080") == []
+    assert store.record("intranet:8080", "") == DerivedEntry("intranet:8080", "", 2, deleted=True)
+    assert len(store) == 3 and all(not e.deleted for e in store.entries())
     assert not store.remove("intranet:8080", "")
+    assert not store.remove("example.com", "nobody")
+    data = json.loads(zlib.decompress(store.serialize()))
+    assert data["d"]["intranet:8080"] == [["", 2, 15, 16, 1]]
+    assert DerivedStore.deserialize(FP, store.serialize()) == store
+
+
+def test_deleted_flag_is_validated():
+    for item in (["a", 0, 15, 16, 2], ["a", 0, 15, 16, True], ["a", 0, 15, 16, 0, 0]):
+        raw = zlib.compress(json.dumps({"v": 1, "d": {"example.com": [item]}}).encode())
+        with pytest.raises(StoreError):
+            DerivedStore.deserialize(FP, raw)
+    raw = zlib.compress(json.dumps({"v": 1, "d": {"example.com": [["a", 0, 15, 16, 0]]}}).encode())
+    assert DerivedStore.deserialize(FP, raw).get("example.com", "a") == DerivedEntry("example.com", "a")
+
+
+def test_deletion_wins_over_older_copies():
+    local, remote = sample(), sample()
+    local.remove("example.com", "alice")
+    assert not local.merge(remote).changed  # the older copy does not bring alice back
+    assert local.get("example.com", "alice") is None
+    assert remote.merge(local).taken == 1  # and the other device learns the deletion
+    assert remote == local
+
+
+def test_conflict_keeps_the_larger_record_on_both_sides():
+    a, b = sample(), sample()
+    a.put(DerivedEntry("example.com", "alice", 1, 15, 20))  # ["alice",1,15,20]
+    b.put(DerivedEntry("example.com", "alice", 1, 7))  # ["alice",1,7]
+    b.remove("example.com", "carol")  # carol: counter 1, deleted
+    a.put(DerivedEntry("example.com", "carol", 1, 7, 20))
+    a_copy, b_copy = a.copy(), b.copy()
+    result_a, result_b = a.merge(b_copy), b.merge(a_copy)
+    assert a == b  # both devices make the same choice
+    # the records are compared as bytes: '["alice",1,7]' > '["alice",1,15,20]' ('7' > '1'),
+    # '["carol",1,7,20]' > '["carol",1,7,20,1]' (']' > ',')
+    assert a.get("example.com", "alice") == DerivedEntry("example.com", "alice", 1, 7)
+    assert a.get("example.com", "carol") == DerivedEntry("example.com", "carol", 1, 7, 20)
+    assert len(result_a.conflicts) == len(result_b.conflicts) == 2
+    for conflict in result_a.conflicts:
+        assert conflict.kept.record() == max(conflict.local.record(), conflict.remote.record())
+    assert [c.kept is c.local for c in result_a.conflicts] == [False, True]
+    assert result_a.taken == 1 and result_b.taken == 1
 
 
 def test_files(tmp_path):

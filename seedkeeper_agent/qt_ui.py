@@ -6,17 +6,18 @@ Each UI call posts a job to the main thread and waits for its result.
 
 import concurrent.futures
 import logging
+import threading
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QRadioButton, QSpinBox, QSystemTrayIcon, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .derivation import describe_length, describe_type
-from .ui import GeneratorChoice, GeneratorRequest, UserInterface
+from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +253,91 @@ class DerivedAccountsDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class _SyncSignals(QObject):
+    progress = Signal(str)
+    finished = Signal(object)
+
+
+class SyncDialog(QDialog):
+    """Explains the Nostr sync; Sync runs it in a worker thread and shows its progress."""
+
+    def __init__(self, relays, run):
+        super().__init__()
+        self.setWindowTitle(f"Seedkeeper - {SYNC_TITLE}")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint)
+        self.resize(560, 420)
+        self._run = run
+        self.running = False
+        layout = QVBoxLayout(self)
+        info = QLabel(_escape(SYNC_INFO).replace("\n", "<br>")
+                      + "<br><br>Relays: " + _escape(", ".join(relays)))
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.result = QPlainTextEdit()
+        self.result.setReadOnly(True)
+        self.result.setVisible(False)
+        layout.addWidget(self.result)
+        buttons = QDialogButtonBox()
+        self.sync = QPushButton("Sync")
+        self.cancel = QPushButton("Cancel")
+        buttons.addButton(self.sync, QDialogButtonBox.ActionRole)
+        buttons.addButton(self.cancel, QDialogButtonBox.RejectRole)
+        # Cancel is the default: Enter pressed by accident must not publish anything
+        self.cancel.setDefault(True)
+        self.sync.setAutoDefault(False)
+        self.sync.clicked.connect(self.start)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.signals = _SyncSignals()
+        self.signals.progress.connect(self._progress)
+        self.signals.finished.connect(self._finished)
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.sync.setEnabled(False)
+        self.cancel.setEnabled(False)
+        self.result.setVisible(False)
+        self._set_status("Starting...", "")
+        signals = self.signals
+        threading.Thread(target=lambda: signals.finished.emit(self._run(signals.progress.emit)),
+                         name="sync-now", daemon=True).start()
+
+    def _set_status(self, text, color):
+        self.status.setText(_escape(text))
+        self.status.setStyleSheet(f"color: {color}" if color else "")
+
+    @Slot(str)
+    def _progress(self, text):
+        self._set_status(text, "")
+
+    @Slot(object)
+    def _finished(self, report):
+        self.running = False
+        self.report = report
+        self.sync.setEnabled(True)
+        self.cancel.setEnabled(True)
+        self.cancel.setText("Close")
+        if report.error:
+            self._set_status(report.error, "#c62828")
+            return
+        if report.conflicts:
+            self._set_status("Synchronized, with conflicts: see below.", "#e65100")
+        else:
+            self._set_status("Synchronized.", "#2e7d32")
+        from .ui import describe_sync
+        self.result.setPlainText(describe_sync(report))
+        self.result.setVisible(True)
+
+    def reject(self):
+        if not self.running:  # the worker thread reports to this window: wait for it
+            super().reject()
+
+
 def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -264,6 +350,7 @@ class QtUserInterface(UserInterface):
         self.on_lock: Optional[Callable[[], None]] = None
         self.on_unlock: Optional[Callable[[], None]] = None
         self.on_list_derived: Optional[Callable[[], None]] = None
+        self.on_sync: Optional[Callable[[], None]] = None
         self.on_quit: Optional[Callable[[], None]] = None
 
     def setup_tray(self):
@@ -278,7 +365,8 @@ class QtUserInterface(UserInterface):
         menu.addAction(self._status_action)
         menu.addSeparator()
         for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock"),
-                           ("List derived password accounts", "on_list_derived")):
+                           ("List derived password accounts", "on_list_derived"),
+                           ("Sync login databases...", "on_sync")):
             action = QAction(text, menu)
             action.triggered.connect(lambda checked=False, a=attr: self._callback(a))
             menu.addAction(action)
@@ -355,6 +443,14 @@ class QtUserInterface(UserInterface):
     def show_derived_accounts(self, groups):
         def show():
             dialog = DerivedAccountsDialog(groups)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
+
+    def show_sync(self, relays, run):
+        def show():
+            dialog = SyncDialog(relays, run)
             dialog.raise_()
             dialog.activateWindow()
             dialog.exec()
