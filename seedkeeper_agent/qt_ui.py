@@ -16,10 +16,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QMessageBox, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
                                QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
+from . import __version__
 from .derivation import describe_length, describe_type
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
+
+HELP_URL = "https://seedkeeper.io/seedkeeper-agent"
+REPOSITORY_URL = "https://github.com/Toporin/Seedkeeper-agent"
+LICENSE = "GPL-3.0 license"
 
 STATE_COLORS = {"no-card": "#9e9e9e", "locked": "#e53935", "unlocked": "#43a047", "error": "#fb8c00"}
 STATE_TEXT = {"no-card": "No card", "locked": "Card locked", "unlocked": "Card unlocked", "error": "Error"}
@@ -341,6 +346,25 @@ class SyncDialog(QDialog):
             super().reject()
 
 
+class AboutDialog(QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Seedkeeper - About")
+        layout = QVBoxLayout(self)
+        self.text = QLabel(
+            f"<b>Seedkeeper Agent</b><br>Version {_escape(__version__)}<br><br>"
+            f'Help: <a href="{HELP_URL}">{HELP_URL}</a><br>'
+            f'Source code: <a href="{REPOSITORY_URL}">{REPOSITORY_URL}</a><br><br>'
+            f"License: {LICENSE}")
+        self.text.setTextFormat(Qt.RichText)
+        self.text.setOpenExternalLinks(True)
+        self.text.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        layout.addWidget(self.text)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -374,12 +398,22 @@ class QtUserInterface(UserInterface):
             action.triggered.connect(lambda checked=False, a=attr: self._callback(a))
             menu.addAction(action)
         menu.addSeparator()
+        about_action = QAction("About", menu)
+        about_action.triggered.connect(self.show_about)
+        menu.addAction(about_action)
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(lambda: self._callback("on_quit"))
         menu.addAction(quit_action)
         self._menu = menu
         self.tray.setContextMenu(menu)
         self.tray.show()
+
+    def show_about(self):
+        """Tray menu "About" (on the GUI thread)."""
+        dialog = AboutDialog()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.exec()
 
     def _callback(self, attr):
         fn = getattr(self, attr)

@@ -97,3 +97,17 @@ print(json.dumps(out))
     assert "2 accounts" in result["result"] and "kept" in result["result"] and "reset it on the site" in result["result"]
     assert result["cancel"] == "Close"
     assert "naddr1xyz" in result["result"] and 'href="https://njump.me/naddr1xyz"' in result["html"]
+
+
+def test_about_dialog():
+    result = run_qt("""
+from seedkeeper_agent.qt_ui import AboutDialog
+dialog = AboutDialog()
+print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalLinks()}))
+""")
+    from seedkeeper_agent import __version__
+    text = result["text"]
+    assert f"Version {__version__}" in text and "GPL-3.0 license" in text
+    assert 'href="https://seedkeeper.io/seedkeeper-agent"' in text
+    assert 'href="https://github.com/Toporin/Seedkeeper-agent"' in text
+    assert result["links"] is True

@@ -7,7 +7,7 @@ name = "seedkeeper-agent"
 version = "0.1.0"
 description = "Desktop agent connecting the Seedkeeper-Browser extension to a Seedkeeper smartcard"
 readme = "README.md"
-license = { text = "GPL-3.0-or-later" }
+license = { text = "GPL-3.0-only" }
 requires-python = ">=3.10"
 dependencies = [
     "pysatochip>=0.18.10",  # Password subtype 0x01 (encode/decode_password_label)
