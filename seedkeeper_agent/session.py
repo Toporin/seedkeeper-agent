@@ -102,6 +102,7 @@ class SyncOutcome:
     published: int = 0
     relays: int = 0
     error: str = ""
+    naddr: str = ""  # NIP-19 address of the database on the relays (its newest version)
 
     def describe(self) -> str:
         parts = [f"{self.entries} account{'s' if self.entries != 1 else ''}"]
@@ -601,7 +602,9 @@ class Session:
             return outcome
         remote_store, remote_time = None, 0
         if remote is not None:
-            blob, remote_time = remote
+            blob, remote_time = remote.blob, remote.created_at
+            self._log_event(fingerprint, "fetched", remote.event_id, remote.pubkey, remote.relays)
+            outcome.naddr = nostr_sync.naddr(remote.pubkey, remote.relays)
             try:
                 remote_store = derived_store.unseal(fingerprint, store_key, blob)
             except StoreError as exc:
@@ -639,17 +642,25 @@ class Session:
             return outcome
         progress(f"Publishing the database to {len(relays)} Nostr relays...")
         try:
-            accepted = nostr_sync.put(sync_key, blob, relays, created_at=max(int(time.time()), remote_time + 1))
+            published = nostr_sync.put(sync_key, blob, relays, created_at=max(int(time.time()), remote_time + 1))
         except Exception as exc:
             logger.exception("sync of %s: publish failed", fingerprint)
             outcome.error = f"Cannot publish to the relays: {exc}"
             return outcome
-        outcome.published, outcome.relays = accepted, len(relays)
-        if accepted:
-            logger.info("sync of %s: published to %d of %d relays", fingerprint, accepted, len(relays))
+        outcome.published, outcome.relays = len(published.accepted), len(relays)
+        if published.accepted:
+            logger.info("sync of %s: published to %d of %d relays", fingerprint, len(published.accepted), len(relays))
+            self._log_event(fingerprint, "published", published.event_id, published.pubkey, published.accepted)
+            outcome.naddr = nostr_sync.naddr(published.pubkey, published.accepted)
         else:
             outcome.error = "No relay accepted the update."
         return outcome
+
+    @staticmethod
+    def _log_event(fingerprint: str, what: str, event_id: str, pubkey: str, relays: List[str]) -> None:
+        """Identifiers to find the event with any Nostr tool (e.g. `nak fetch <nevent>`)."""
+        logger.info("sync of %s: %s event %s (nevent %s, naddr %s)", fingerprint, what, event_id,
+                    nostr_sync.nevent(event_id, relays, pubkey), nostr_sync.naddr(pubkey, relays))
 
     def show_sync(self) -> None:
         """Tray menu "Sync login databases...": the sync window runs sync_now() if the user
@@ -704,6 +715,8 @@ class Session:
             outcome = self._sync_one(fp, self.derived.store_keys[fp], sync_key, generation,
                                      lambda text: progress(f"{name}: {text}"))
             report.lines.append(f"{name}: {outcome.describe()}")
+            if outcome.naddr:
+                report.addresses.append((fp, outcome.naddr, nostr_sync.VIEWER_URL + outcome.naddr))
             for conflict in outcome.conflicts:
                 report.conflicts.append(_describe_conflict(conflict))
             audit.info("sync of %s from the tray: %s", fp, outcome.describe())

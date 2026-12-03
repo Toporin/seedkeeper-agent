@@ -67,7 +67,8 @@ release = threading.Event()
 def run(progress):
     progress("Fetching...")
     release.wait(10)
-    return SyncReport(lines=["Master password 94e6b209: 2 accounts."], conflicts=["example.com, login 'a': kept"])
+    return SyncReport(lines=["Master password 94e6b209: 2 accounts."], conflicts=["example.com, login 'a': kept"],
+                      addresses=[("94e6b209", "naddr1xyz", "https://njump.me/naddr1xyz")])
 dialog = SyncDialog(["wss://relay.example"], run)
 dialog.show()
 out = {"default": dialog.cancel.isDefault(), "info": labels(dialog)}
@@ -85,6 +86,7 @@ while dialog.running and __import__("time").time() < deadline:
 out["status"] = dialog.status.text()
 out["result"] = dialog.result.toPlainText()
 out["cancel"] = dialog.cancel.text()
+out["html"] = dialog.result.toHtml()
 print(json.dumps(out))
 """)
     assert result["default"] is True
@@ -94,3 +96,4 @@ print(json.dumps(out))
     assert "conflicts" in result["status"]
     assert "2 accounts" in result["result"] and "kept" in result["result"] and "reset it on the site" in result["result"]
     assert result["cancel"] == "Close"
+    assert "naddr1xyz" in result["result"] and 'href="https://njump.me/naddr1xyz"' in result["html"]

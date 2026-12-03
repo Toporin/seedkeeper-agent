@@ -323,6 +323,22 @@ Possible extension for stores above the size limit: split the entries over sever
 each part under its own slot key (`slot:part-<i>:<ctr>`). Because merging is per entry, each part stays
 self-contained.
 
+### 7.6 Reviewing what is published
+
+After each sync the agent gives NIP-19 identifiers of the event, so the user can fetch it with any Nostr tool and
+check what the relays hold (an opaque NIP-44 payload, the tags, the time and the size):
+
+- **naddr** (`naddr1…`): kind 30078, the public key, the empty d tag (a TLV of length 0) and up to 3 relay hints.
+  It names the address, so it always resolves to the newest version. Shown in the sync window for each master
+  password, with a link to a web viewer (`https://njump.me/<naddr>`), and logged.
+- **nevent** (`nevent1…`) and the **event id** (hex): this version only; relays drop it once a newer version
+  replaces it. Logged, for an audit trail of each update.
+
+The relay hints are the relays that accepted the published event, or that returned the fetched one when nothing
+was published. Anyone holding the naddr (or the public key) can link the updates of this database to each other,
+as the relays can; the window warns that opening the link gives the viewer site the user's IP address and this
+address. For example, with the `nak` command line tool: `nak fetch naddr1…`.
+
 ## 8. Agent behaviour
 
 ### Unlock

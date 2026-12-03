@@ -44,6 +44,8 @@ class SyncReport:
     lines: List[str] = field(default_factory=list)  # one per master password
     conflicts: List[str] = field(default_factory=list)  # entries changed on two devices with the same counter
     error: str = ""  # nothing was synchronized, e.g. no card
+    # (fingerprint, NIP-19 naddr, web viewer URL) of each database on the relays
+    addresses: List[Tuple[str, str, str]] = field(default_factory=list)
 
 
 SYNC_TITLE = "Sync login databases"
@@ -60,6 +62,12 @@ def describe_sync(report: SyncReport) -> str:
     if report.error:
         return report.error
     text = "\n".join(report.lines)
+    if report.addresses:
+        text += ("\n\nThe encrypted database on the relays, to review what is published with any Nostr tool "
+                 "(this address always gives the newest version):")
+        for fingerprint, naddr, url in report.addresses:
+            text += f"\nMaster password {fingerprint}:\n{naddr}\n{url}"
+        text += "\nOpening the link tells that website your IP address and this address."
     if report.conflicts:
         text += ("\n\nSome accounts were changed on two devices before they were synchronized. One version "
                  "of each was kept:\n" + "\n".join(report.conflicts)

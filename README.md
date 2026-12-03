@@ -92,7 +92,8 @@ unlocked card, the saved domains and logins with their length, counter and chara
 **Sync login databases...** explains what is sent, then, if you click Sync, fetches the copy on the Nostr relays,
 merges it with the local file and publishes the result; the card must be inserted and unlocked. A login changed on
 two computers with the same counter before they synced is a conflict: one version is kept, the same on every
-computer, and the window lists it. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
+computer, and the window lists it. To review what is published, the window gives the Nostr address (`naddr`) of
+each database, with a link to a web viewer; the log also has the id (and `nevent`) of each event. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
 
 ## Files
 

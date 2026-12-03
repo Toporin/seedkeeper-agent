@@ -5,7 +5,7 @@ from seedkeeper_agent.constants import EXPORT_SECURE_ONLY, ErrorCode
 from seedkeeper_agent.derived_index import DEDICATED_LABEL, entry_id
 from seedkeeper_agent.derived_store import DerivedEntry
 from seedkeeper_agent.session import AgentError
-from seedkeeper_agent.ui import GeneratorChoice
+from seedkeeper_agent.ui import GeneratorChoice, describe_sync
 
 URL = "https://www.example.com/signup"
 
@@ -207,7 +207,8 @@ def test_unreadable_file_is_never_overwritten(unlocked, card, ui):
     unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
     fp = masters(card)[0].fingerprint
     path = derived_store.store_path(unlocked.config.path.parent, fp)
-    damaged = path.read_bytes()[:-1] + b"\x00"
+    raw = path.read_bytes()
+    damaged = raw[:-1] + bytes([raw[-1] ^ 1])  # flip a bit of the GCM tag
     path.write_bytes(damaged)
     relock(unlocked)
     assert unlocked.unlocked and unlocked.find_logins(URL, None) == []
@@ -246,9 +247,9 @@ def test_sync_merges_and_publishes(unlocked, card, ui, monkeypatch):
     published = []
     remote = {}
     monkeypatch.setattr(nostr_sync, "available", lambda: True)
-    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: remote.get(key))
+    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: fetched(remote.get(key), relays))
     monkeypatch.setattr(nostr_sync, "put", lambda key, blob, relays, created_at=None: published.append(
-        (key, blob, created_at)) or len(relays))
+        (key, blob, created_at)) or nostr_sync.Published(list(relays), EVENT_ID, PUBKEY))
     monkeypatch.setattr("threading.Thread.start", lambda self: None)  # run syncs by hand
     unlocked.config.settings["nostr_sync"] = True
 
@@ -286,21 +287,30 @@ def test_sync_merges_and_publishes(unlocked, card, ui, monkeypatch):
     assert published == []
 
 
+EVENT_ID, PUBKEY = "ab" * 32, "cd" * 32
+
+
+def fetched(copy, relays):
+    """(blob, created_at) stored by the fake relays, as nostr_sync.get() returns it."""
+    return None if copy is None else nostr_sync.Fetched(copy[0], copy[1], EVENT_ID, PUBKEY, list(relays)[:1])
+
+
 def sync_setup(unlocked, monkeypatch):
     """Fake relays: returns (remote copies by sync key, published events)."""
     remote, published = {}, []
     monkeypatch.setattr(nostr_sync, "available", lambda: True)
-    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: remote.get(key))
+    monkeypatch.setattr(nostr_sync, "get", lambda key, relays: fetched(remote.get(key), relays))
 
     def put(key, blob, relays, created_at=None):
         published.append((key, blob, created_at))
         remote[key] = (blob, created_at)
-        return len(relays)
+        return nostr_sync.Published(list(relays)[:2], EVENT_ID, PUBKEY)  # two relays accept it
     monkeypatch.setattr(nostr_sync, "put", put)
     return remote, published
 
 
-def test_sync_now(unlocked, card, ui, monkeypatch):
+def test_sync_now(unlocked, card, ui, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="seedkeeper_agent.session")
     remote, published = sync_setup(unlocked, monkeypatch)
     assert not unlocked.config.settings["nostr_sync"]  # no automatic sync by default
     ui.generator = derived()
@@ -312,7 +322,13 @@ def test_sync_now(unlocked, card, ui, monkeypatch):
     fp = masters(card)[0].fingerprint
     assert report.error == "" and report.conflicts == []
     assert report.lines == [f"Master password {fp}: 1 account; no copy on the relays yet; "
-                            "published to 5 of 5 relays."]
+                            "published to 2 of 5 relays."]
+    relays = unlocked.config.settings["nostr_relays"]
+    naddr = nostr_sync.naddr(PUBKEY, relays[:2])  # the relays that accepted the event
+    assert report.addresses == [(fp, naddr, "https://njump.me/" + naddr)]
+    assert f"Master password {fp}:\n{naddr}\nhttps://njump.me/{naddr}" in describe_sync(report)
+    nevent = nostr_sync.nevent(EVENT_ID, relays[:2], PUBKEY)
+    assert f"published event {EVENT_ID} (nevent {nevent}, naddr {naddr})" in caplog.text
     assert any("Fetching" in p for p in ui.sync_progress) and any("Publishing" in p for p in ui.sync_progress)
     store_key, sync_key = unlocked.derived.store_keys[fp], unlocked.derived.sync_keys[fp]
     assert derived_store.unseal(fp, store_key, published[0][1]) == unlocked.derived.stores[fp]
@@ -325,7 +341,7 @@ def test_sync_now(unlocked, card, ui, monkeypatch):
     unlocked.show_sync()
     report = ui.sync_reports[-1]
     assert report.lines == [f"Master password {fp}: 2 accounts; 1 received from the relays; "
-                            "published to 5 of 5 relays."]
+                            "published to 2 of 5 relays."]
     assert report.conflicts == ["example.com, login 'alice', counter 0: kept the version of this computer "
                                 "(16 characters, a-z A-Z 0-9 symbols) rather than 16 characters, a-z A-Z 0-9."]
     assert unlocked.derived.stores[fp].get("example.com", "alice").ptype == 15
@@ -334,6 +350,8 @@ def test_sync_now(unlocked, card, ui, monkeypatch):
     unlocked.show_sync()
     assert ui.sync_reports[-1].conflicts == [] and len(published) == 2
     assert ui.sync_reports[-1].lines[0].endswith("the relays are up to date.")
+    # nothing published: the address is the one of the copy fetched
+    assert ui.sync_reports[-1].addresses[0][1] == nostr_sync.naddr(PUBKEY, relays[:1])
 
 
 def test_sync_now_publishes_deletions(unlocked, card, ui, monkeypatch):
@@ -416,7 +434,8 @@ def test_list_derived_accounts_reports_unreadable_file(unlocked, card, ui):
     ui.generator = derived()
     unlocked.save_login(URL, "alice", unlocked.generate_password(URL, "alice", "t"), None, "t")
     path = derived_store.store_path(unlocked.config.path.parent, masters(card)[0].fingerprint)
-    path.write_bytes(path.read_bytes()[:-1] + b"\x00")
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     relock(unlocked)
     [group] = unlocked.list_derived_accounts()
     assert group.entries == [] and "cannot be read" in group.error

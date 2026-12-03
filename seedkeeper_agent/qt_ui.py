@@ -13,8 +13,8 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
+                               QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
 from .derivation import describe_length, describe_type
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
@@ -276,8 +276,8 @@ class SyncDialog(QDialog):
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.result = QPlainTextEdit()
-        self.result.setReadOnly(True)
+        self.result = QTextBrowser()  # read-only, selectable; the viewer links open in the browser
+        self.result.setOpenExternalLinks(True)
         self.result.setVisible(False)
         layout.addWidget(self.result)
         buttons = QDialogButtonBox()
@@ -330,7 +330,10 @@ class SyncDialog(QDialog):
         else:
             self._set_status("Synchronized.", "#2e7d32")
         from .ui import describe_sync
-        self.result.setPlainText(describe_sync(report))
+        html = _escape(describe_sync(report))
+        for _, _, url in report.addresses:
+            html = html.replace(_escape(url), f'<a href="{_escape(url)}">{_escape(url)}</a>')
+        self.result.setHtml(html.replace("\n", "<br>"))
         self.result.setVisible(True)
 
     def reject(self):

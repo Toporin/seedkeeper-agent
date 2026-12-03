@@ -31,7 +31,7 @@ import json
 import logging
 import os
 import time
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, NamedTuple, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,8 @@ MAX_EVENT_BYTES = 256 * 1024  # accepted from relays
 # JSON by default. A 40960-byte plaintext pads to 40960 and gives an event of about 55 KB;
 # the next padding size (49152) would not fit.
 MAX_SYNC_BLOB = 40960
+VIEWER_URL = "https://njump.me/"  # web viewer for NIP-19 addresses, shown to the user
+MAX_ADDRESS_RELAYS = 3  # relay hints in an naddr or nevent
 
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141  # secp256k1 order
 
@@ -167,6 +169,97 @@ def nip44_decrypt(conv_key: bytes, payload: str) -> str:
     return nip44_decrypt_bytes(conv_key, payload).decode("utf-8")
 
 
+# ----------------------------------------------------------------- NIP-19
+
+_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _polymod(values) -> int:
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def _hrp_expand(hrp: str) -> List[int]:
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def _convert_bits(data, from_bits: int, to_bits: int, pad: bool) -> List[int]:
+    acc, bits, out, maxv = 0, 0, [], (1 << to_bits) - 1
+    for value in data:
+        acc = (acc << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            out.append((acc >> bits) & maxv)
+    if pad and bits:
+        out.append((acc << (to_bits - bits)) & maxv)
+    elif not pad and (bits >= from_bits or (acc << (to_bits - bits)) & maxv):
+        raise ValueError("invalid padding")
+    return out
+
+
+def bech32_encode(hrp: str, data: bytes) -> str:
+    """Bech32 (BIP-173), without its 90-character limit, as NIP-19 uses it."""
+    words = _convert_bits(data, 8, 5, True)
+    polymod = _polymod(_hrp_expand(hrp) + words + [0] * 6) ^ 1
+    return hrp + "1" + "".join(_BECH32[w] for w in words + [(polymod >> 5 * (5 - i)) & 31 for i in range(6)])
+
+
+def bech32_decode(text: str) -> Tuple[str, bytes]:
+    text = text.lower()
+    hrp, _, rest = text.rpartition("1")
+    if not hrp or len(rest) < 6 or any(c not in _BECH32 for c in rest):
+        raise ValueError("not a bech32 string")
+    words = [_BECH32.index(c) for c in rest]
+    if _polymod(_hrp_expand(hrp) + words) != 1:
+        raise ValueError("bad bech32 checksum")
+    return hrp, bytes(_convert_bits(words[:-6], 5, 8, False))
+
+
+def _tlv(items) -> bytes:
+    return b"".join(bytes([t, len(v)]) + v for t, v in items)
+
+
+def _relay_hints(relays: Iterable[str]) -> list:
+    return [(1, r.encode("ascii")) for r in list(relays)[:MAX_ADDRESS_RELAYS] if len(r) < 256 and r.isascii()]
+
+
+def naddr(pubkey: str, relays: Iterable[str] = (), kind: int = KIND, identifier: str = D_TAG) -> str:
+    """NIP-19 address of an addressable event: always resolves to its newest version."""
+    return bech32_encode("naddr", _tlv([(0, identifier.encode("utf-8")), *_relay_hints(relays),
+                                        (2, bytes.fromhex(pubkey)), (3, kind.to_bytes(4, "big"))]))
+
+
+def nevent(event_id: str, relays: Iterable[str] = (), author: str = "", kind: int = KIND) -> str:
+    """NIP-19 reference to one event (this version only: relays drop it once replaced)."""
+    items = [(0, bytes.fromhex(event_id)), *_relay_hints(relays)]
+    if author:
+        items.append((2, bytes.fromhex(author)))
+    items.append((3, kind.to_bytes(4, "big")))
+    return bech32_encode("nevent", _tlv(items))
+
+
+class Published(NamedTuple):
+    accepted: List[str]  # relays that accepted the event
+    event_id: str
+    pubkey: str
+
+
+class Fetched(NamedTuple):
+    blob: bytes
+    created_at: int
+    event_id: str
+    pubkey: str
+    relays: List[str]  # relays that returned this event
+
+
 # ---------------------------------------------------------------- events
 
 def _event_id(ev: dict) -> bytes:
@@ -239,37 +332,43 @@ async def _query(url: str, pubkey: str) -> List[dict]:
 
 # ------------------------------------------------------------ public API
 
-async def put_async(secret: bytes, blob: bytes, relays: Iterable[str], created_at: Optional[int] = None) -> int:
-    """Publish the blob; returns the number of relays that accepted it. Raises ValueError if
-    the blob is larger than MAX_SYNC_BLOB."""
+async def put_async(secret: bytes, blob: bytes, relays: Iterable[str],
+                    created_at: Optional[int] = None) -> Published:
+    """Publish the blob; returns the relays that accepted it and the event. Raises ValueError
+    if the blob is larger than MAX_SYNC_BLOB."""
     if len(blob) > MAX_SYNC_BLOB:
         raise ValueError(f"store too large to sync: {len(blob)} bytes, at most {MAX_SYNC_BLOB}")
     sk = slot_key(secret)
     pk = public_key_hex(sk)
     ev = sign_event(sk, nip44_encrypt_bytes(conversation_key(sk, pk), blob), created_at)
+    relays = list(relays)
     results = await asyncio.gather(*(_publish(r, ev) for r in relays))
-    return sum(results)
+    return Published([r for r, ok in zip(relays, results) if ok], ev["id"], pk)
 
 
-async def get_async(secret: bytes, relays: Iterable[str]) -> Optional[Tuple[bytes, int]]:
-    """Newest blob that verifies and decrypts, with its created_at; None if no relay has one."""
+async def get_async(secret: bytes, relays: Iterable[str]) -> Optional[Fetched]:
+    """Newest blob that verifies and decrypts, with its event; None if no relay has one."""
     sk = slot_key(secret)
     pk = public_key_hex(sk)
-    found = [e for lst in await asyncio.gather(*(_query(r, pk) for r in relays))
-             for e in lst if verify_event(e, pk)]
+    relays = list(relays)
+    found = {}  # event id -> (event, relays that returned it)
+    for relay, events in zip(relays, await asyncio.gather(*(_query(r, pk) for r in relays))):
+        for ev in events:
+            if verify_event(ev, pk):
+                found.setdefault(ev["id"], (ev, []))[1].append(relay)
     conv_key = conversation_key(sk, pk)
     # newest first; on equal times relays keep the lowest id (NIP-01)
-    for ev in sorted(found, key=lambda e: (-e["created_at"], e["id"])):
+    for ev, sources in sorted(found.values(), key=lambda f: (-f[0]["created_at"], f[0]["id"])):
         try:
-            return nip44_decrypt_bytes(conv_key, ev["content"]), ev["created_at"]
+            return Fetched(nip44_decrypt_bytes(conv_key, ev["content"]), ev["created_at"], ev["id"], pk, sources)
         except ValueError as exc:
             logger.warning("sync event %s cannot be decrypted: %s", ev["id"], exc)
     return None
 
 
-def put(secret: bytes, blob: bytes, relays: Iterable[str], created_at: Optional[int] = None) -> int:
+def put(secret: bytes, blob: bytes, relays: Iterable[str], created_at: Optional[int] = None) -> Published:
     return asyncio.run(put_async(secret, blob, list(relays), created_at))
 
 
-def get(secret: bytes, relays: Iterable[str]) -> Optional[Tuple[bytes, int]]:
+def get(secret: bytes, relays: Iterable[str]) -> Optional[Fetched]:
     return asyncio.run(get_async(secret, list(relays)))

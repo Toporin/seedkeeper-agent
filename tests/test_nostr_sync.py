@@ -163,9 +163,12 @@ def relay():
 
 def test_put_and_get_through_a_relay(relay):
     assert ns.get(SECRET, [relay.url]) is None
-    assert ns.put(SECRET, b"first", [relay.url, "ws://127.0.0.1:1"], created_at=1000) == 1
-    assert ns.put(SECRET, b"second", [relay.url], created_at=1001) == 1
-    assert ns.get(SECRET, [relay.url, "ws://127.0.0.1:1"]) == (b"second", 1001)
+    first = ns.put(SECRET, b"first", [relay.url, "ws://127.0.0.1:1"], created_at=1000)
+    assert first.accepted == [relay.url] and first.pubkey == ns.public_key(SECRET)
+    second = ns.put(SECRET, b"second", [relay.url], created_at=1001)
+    assert second.event_id == relay.published[-1]["id"] != first.event_id
+    got = ns.get(SECRET, [relay.url, "ws://127.0.0.1:1"])
+    assert got == (b"second", 1001, second.event_id, second.pubkey, [relay.url])
 
 
 def test_relays_see_neither_header_nor_fingerprint(relay):
@@ -189,7 +192,7 @@ def test_equal_times_keep_the_lowest_id(relay):
         ns.put(SECRET, b"two", [other.url], created_at=1000)
         ids = {r: next(iter(r.events.values()))["id"] for r in (relay, other)}
         expected = b"one" if ids[relay] < ids[other] else b"two"
-        assert ns.get(SECRET, [relay.url, other.url]) == (expected, 1000)
+        assert ns.get(SECRET, [relay.url, other.url])[:2] == (expected, 1000)
     finally:
         other.stop()
 
@@ -201,7 +204,7 @@ def test_undecryptable_newest_falls_back(relay):
     try:
         bad = ns.sign_event(sk, "AgAA" + "A" * 200, created_at=2000)  # signed, but not valid NIP-44
         asyncio.run(ns._publish(other.url, bad))
-        assert ns.get(SECRET, [relay.url, other.url]) == (b"genuine", 1000)
+        assert ns.get(SECRET, [relay.url, other.url])[:2] == (b"genuine", 1000)
     finally:
         other.stop()
 
@@ -239,3 +242,40 @@ def test_extended_length_prefix_is_decrypted():
     small = b"\x00\x00" + (100).to_bytes(4, "big") + b"z" * 100 + bytes(ns.calc_padded_len(100) - 100)
     with pytest.raises(ValueError):
         ns.nip44_decrypt_bytes(key, _payload(key, small))
+
+
+def test_nip19_examples():
+    # the examples of NIP-19
+    pubkey = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+    assert ns.bech32_encode("npub", bytes.fromhex(pubkey)) == \
+        "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg"
+    tlv = ns._tlv([(0, bytes.fromhex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")),
+                   (1, b"wss://r.x.com"), (1, b"wss://djbas.sadkb.com")])
+    assert ns.bech32_encode("nprofile", tlv) == (
+        "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p")
+    assert ns.bech32_decode("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg") == \
+        ("npub", bytes.fromhex(pubkey))
+    with pytest.raises(ValueError):
+        ns.bech32_decode("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptq")
+
+
+def _parse_tlv(data):
+    out = []
+    while data:
+        t, n = data[0], data[1]
+        out.append((t, data[2:2 + n]))
+        data = data[2 + n:]
+    return out
+
+
+def test_naddr_and_nevent():
+    pk, eid = "cd" * 32, "ab" * 32
+    relays = ["wss://a.example", "wss://b.example", "wss://c.example", "wss://d.example"]
+    hrp, data = ns.bech32_decode(ns.naddr(pk, relays))
+    assert hrp == "naddr"
+    assert _parse_tlv(data) == [(0, b""), (1, b"wss://a.example"), (1, b"wss://b.example"), (1, b"wss://c.example"),
+                                (2, bytes.fromhex(pk)), (3, (30078).to_bytes(4, "big"))]  # empty d tag, 3 relays
+    hrp, data = ns.bech32_decode(ns.nevent(eid, relays[:1], pk))
+    assert hrp == "nevent"
+    assert _parse_tlv(data) == [(0, bytes.fromhex(eid)), (1, b"wss://a.example"), (2, bytes.fromhex(pk)),
+                                (3, (30078).to_bytes(4, "big"))]
