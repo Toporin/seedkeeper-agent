@@ -1,9 +1,12 @@
-"""Password strength shown in the password generator: bits of entropy and a rating."""
+"""Password strength shown in the password generator.
+
+A generated password is rated by the entropy of its generation
+(derivation.generated_entropy()), from its type, character sets and length; changes made
+by the user are not rated.
+"""
 
 import math
-from typing import Optional, Tuple
-
-ZXCVBN_MAX_LENGTH = 72  # zxcvbn refuses longer passwords
+from typing import Tuple
 
 RATINGS = (  # (below this many bits, name, colour)
     (40, "poor", "#c62828"),
@@ -19,17 +22,3 @@ def rating(bits: float) -> Tuple[str, str]:
         if bits < limit:
             return name, colour
     raise AssertionError("unreachable")
-
-
-def estimate_entropy(password: str) -> Optional[float]:
-    """Bits of entropy of a password typed or edited by the user, estimated by zxcvbn (on
-    its first 72 characters: more characters can only add guesses). None if zxcvbn is not
-    installed. zxcvbn underestimates random strings, so a generated password that was not
-    changed is rated with derivation.generated_entropy() instead."""
-    if not password:
-        return 0.0
-    try:
-        from zxcvbn import zxcvbn
-    except ImportError:
-        return None
-    return zxcvbn(password[:ZXCVBN_MAX_LENGTH])["guesses_log10"] * math.log2(10)

@@ -132,9 +132,12 @@ out["regenerated"] = dialog.password.text() != first and len(dialog.password.tex
 dialog.random_options.kind.setCurrentIndex(1)
 out["words"] = len(dialog.password.text().split())
 out["bip39_strength"] = dialog.strength.text()
-dialog.password.setText("my own edit")
-dialog._update_strength()
+dialog.password.setText(dialog.password.text() + " more")
 out["edited_strength"] = dialog.strength.text()
+dialog.random_options.kind.setCurrentIndex(0)
+dialog.random_options.length.setValue(5)  # about 24 bits
+out["short_strength"] = dialog.strength.text()
+dialog.password.setText("my own edit")
 out["choice"] = [dialog.choice().derived, dialog.choice().password]
 dialog.password.setText("")
 out["ok_empty"] = dialog.buttons.button(dialog.buttons.StandardButton.Ok).isEnabled()
@@ -146,10 +149,12 @@ print(json.dumps(out))
 """)
     assert result["derived_default"] is True and result["random_enabled"] is False
     assert result["hidden"] is True and result["shown"] is True
-    assert result["first_len"] == 20 and "excellent" in result["strength"] and "estimated" not in result["strength"]
+    assert result["first_len"] == 20 and "excellent" in result["strength"] and "not rated" not in result["strength"]
     assert result["regenerated"] is True
     assert result["words"] == 12 and "about 128 bits" in result["bip39_strength"]
-    assert "estimated" in result["edited_strength"]
+    # edits keep the rating of the generated password, and say so
+    assert "about 128 bits; your changes are not rated" in result["edited_strength"]
+    assert "poor" in result["short_strength"] and "not rated" not in result["short_strength"]
     assert result["choice"] == [False, "my own edit"]
     assert result["ok_empty"] is False and "Enter a password" in result["error"]
     assert result["derived_choice"] == [True, "alice", 15, 16]

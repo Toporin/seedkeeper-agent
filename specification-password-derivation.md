@@ -362,10 +362,10 @@ may edit it. It is made of 64 bytes from the operating system's CSPRNG, rendered
 BIP39 mnemonic): the same rendering as a derived password, from random bytes instead of the card's derivation. The
 proposed length is the setting `password_generator_length` (16), kept within 4–64. The reply is the password as
 shown when the user clicks OK. A strength meter rates it: poor below 40 bits, weak below 75, good below 100, else
-excellent. An unchanged generated password is rated by the entropy of its generation (a BIP39 mnemonic of n words:
-32n/3 bits; a password of length L with n sets: (L − n)·log₂(size of the joined sets) + Σ log₂(size of each set),
-ignoring the random positions). An edited one is rated by zxcvbn, which underestimates random strings. Without a
-`url`, or with the card locked, the reply is a random password made by the agent without asking.
+excellent, from the entropy of its generation (a BIP39 mnemonic of n words: 32n/3 bits; a password of length L with
+n sets: (L − n)·log₂(size of the joined sets) + Σ log₂(size of each set), ignoring the random positions). Changes
+typed by the user are not rated: the meter keeps the rating of the generated password and says so. Without a `url`,
+or with the card locked, the reply is a random password made by the agent without asking.
 
 ### `set-login`
 If the submitted password is a pending derived password for the same domain and login, the save window asks how

@@ -110,10 +110,6 @@ def test_generated_entropy():
 
 
 def test_strength_rating():
-    from seedkeeper_agent.strength import estimate_entropy, rating
+    from seedkeeper_agent.strength import rating
     assert [rating(b)[0] for b in (0, 39.9, 40, 74.9, 75, 99.9, 100, 500)] == \
         ["poor", "poor", "weak", "weak", "good", "good", "excellent", "excellent"]
-    pytest.importorskip("zxcvbn")
-    assert estimate_entropy("") == 0
-    assert estimate_entropy("password123") < 40
-    assert estimate_entropy("x" * 200) is not None  # longer than zxcvbn accepts

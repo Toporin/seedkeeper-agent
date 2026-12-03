@@ -20,7 +20,7 @@ from . import __version__
 from .constants import MAX_FIELD_BYTES
 from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
                          describe_length, describe_type, generated_entropy, random_password)
-from .strength import estimate_entropy, rating
+from .strength import rating
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
@@ -259,10 +259,7 @@ class GeneratorDialog(QDialog):
         random_form.addRow("Strength:", strength_row)
         layout.addWidget(self.random_params)
         self._generated = ""  # the last generated password, rated by how it was made
-        self._strength_timer = QTimer(self)  # zxcvbn can take a while on long input: wait for a pause
-        self._strength_timer.setSingleShot(True)
-        self._strength_timer.setInterval(250)
-        self._strength_timer.timeout.connect(self._update_strength)
+        self._bits = 0.0  # entropy of its generation
 
         self.error = QLabel("")
         self.error.setStyleSheet("color: #c62828")
@@ -287,29 +284,19 @@ class GeneratorDialog(QDialog):
         self.random_options.update_rows()
         if self.random_options.valid():
             self._generated = random_password(self.random_options.ptype(), self.random_options.length_value())
+            self._bits = generated_entropy(self.random_options.ptype(), self.random_options.length_value())
             self.password.setText(self._generated)
         self._update()
 
     def _password_changed(self):
-        if self.password.text() == self._generated:
-            self._update_strength()
-        else:
-            self._strength_timer.start()
+        self._update_strength()
         self._update()
 
     def _update_strength(self):
-        self._strength_timer.stop()
-        text = self.password.text()
-        if text and text == self._generated:
-            bits = generated_entropy(self.random_options.ptype(), self.random_options.length_value())
-            note = ""
-        else:
-            bits = estimate_entropy(text)
-            note = ", estimated"
-        if bits is None:
-            self.strength_bar.setValue(0)
-            self.strength.setText("unknown (install zxcvbn)")
-            return
+        """Rated by how the password was generated (its options); changes typed by the user
+        are not rated."""
+        bits = self._bits
+        note = "" if self.password.text() == self._generated else "; your changes are not rated"
         name, colour = rating(bits)
         self.strength_bar.setValue(min(int(bits), 128))
         self.strength_bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {colour}; }}")
