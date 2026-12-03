@@ -84,7 +84,8 @@ through Nostr relays (tray menu **Sync login databases...**, needs `pip install 
 encrypted a second time with NIP-44 under a dedicated key: they see a public key, a padded size and update times,
 but not the content or the master password fingerprint.
 
-When the extension's password generator is used on a site, the agent asks for a random or a derived password; when
+When the extension's password generator is used on a site, the agent asks for a random or a derived password (for a
+random one: type, character sets and length, a password you can show, regenerate or edit, and its strength); when
 that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
 master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
 and filled like the others. The tray menu's **List derived password accounts** shows, for each master password on the
@@ -117,7 +118,7 @@ Settings (edit `config.json`, restart the agent):
 | `lock_when_browsers_closed` | true | lock when no browser is connected for `browsers_closed_grace_seconds` (10) |
 | `export_min_interval_seconds` | 1.0 | minimum delay between two password exports |
 | `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many successful exports |
-| `password_generator_length` | 24 | `generate-password` |
+| `password_generator_length` | 16 | length of random passwords: proposed in the generator, or made without asking |
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
 | `nostr_sync` | false | also sync the derived passwords file automatically, at unlock and after each change (needs `.[sync]`) |
 | `nostr_relays` | 5 public relays | relays used to sync the derived passwords file |

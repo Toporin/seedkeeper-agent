@@ -111,3 +111,45 @@ print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalL
     assert 'href="https://seedkeeper.io/seedkeeper-agent"' in text
     assert 'href="https://github.com/Toporin/Seedkeeper-agent"' in text
     assert result["links"] is True
+
+
+def test_generator_random_password():
+    result = run_qt("""
+from PySide6.QtWidgets import QLineEdit
+from seedkeeper_agent.qt_ui import GeneratorDialog
+from seedkeeper_agent.ui import GeneratorRequest
+dialog = GeneratorDialog(GeneratorRequest("Browser", "example.com", "alice", 0, 15, 16, False, True, 20))
+out = {"derived_default": dialog.derived.isChecked(), "random_enabled": dialog.random_params.isEnabled()}
+dialog.random.setChecked(True)
+first = dialog.password.text()
+out["hidden"] = dialog.password.echoMode() == QLineEdit.Password
+dialog.reveal.trigger()
+out["shown"] = dialog.password.echoMode() == QLineEdit.Normal
+out["first_len"] = len(first)
+out["strength"] = dialog.strength.text()
+dialog.generate.click()
+out["regenerated"] = dialog.password.text() != first and len(dialog.password.text()) == 20
+dialog.random_options.kind.setCurrentIndex(1)
+out["words"] = len(dialog.password.text().split())
+out["bip39_strength"] = dialog.strength.text()
+dialog.password.setText("my own edit")
+dialog._update_strength()
+out["edited_strength"] = dialog.strength.text()
+out["choice"] = [dialog.choice().derived, dialog.choice().password]
+dialog.password.setText("")
+out["ok_empty"] = dialog.buttons.button(dialog.buttons.StandardButton.Ok).isEnabled()
+out["error"] = dialog.error.text()
+dialog.derived.setChecked(True)
+c = dialog.choice()
+out["derived_choice"] = [c.derived, c.login, c.ptype, c.length]
+print(json.dumps(out))
+""")
+    assert result["derived_default"] is True and result["random_enabled"] is False
+    assert result["hidden"] is True and result["shown"] is True
+    assert result["first_len"] == 20 and "excellent" in result["strength"] and "estimated" not in result["strength"]
+    assert result["regenerated"] is True
+    assert result["words"] == 12 and "about 128 bits" in result["bip39_strength"]
+    assert "estimated" in result["edited_strength"]
+    assert result["choice"] == [False, "my own edit"]
+    assert result["ok_empty"] is False and "Enter a password" in result["error"]
+    assert result["derived_choice"] == [True, "alice", 15, 16]

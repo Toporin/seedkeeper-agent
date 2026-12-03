@@ -354,7 +354,18 @@ store already has an entry for this domain and login, the counter proposed is th
 are the saved ones; after a deleted entry, the counter proposed is also the next one. A counter that is not higher
 than the stored one is refused unless all parameters are those stored (section 6.2). Choosing derived creates the dedicated master password if needed, opens its store, derives the
 password (rate-limited like an export) and remembers it as **pending** (SHA-256 of the password, parameters) for 30
-minutes, in memory. Without a `url`, or for a random password, the reply is a random password as before.
+minutes, in memory.
+
+For a **random** password (stored on the card if saved), the same window offers type, character sets and length
+(or words), and shows the password, hidden by default, with a button to show it and a **Generate** button; the user
+may edit it. It is made of 64 bytes from the operating system's CSPRNG, rendered as in section 5.2 (or 5.3 for a
+BIP39 mnemonic): the same rendering as a derived password, from random bytes instead of the card's derivation. The
+proposed length is the setting `password_generator_length` (16), kept within 4–64. The reply is the password as
+shown when the user clicks OK. A strength meter rates it: poor below 40 bits, weak below 75, good below 100, else
+excellent. An unchanged generated password is rated by the entropy of its generation (a BIP39 mnemonic of n words:
+32n/3 bits; a password of length L with n sets: (L − n)·log₂(size of the joined sets) + Σ log₂(size of each set),
+ignoring the random positions). An edited one is rated by zxcvbn, which underestimates random strings. Without a
+`url`, or with the card locked, the reply is a random password made by the agent without asking.
 
 ### `set-login`
 If the submitted password is a pending derived password for the same domain and login, the save window asks how

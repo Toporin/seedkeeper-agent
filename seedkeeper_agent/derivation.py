@@ -149,6 +149,26 @@ def render(derived: bytes, ptype: int, length: int) -> str:
     return render_password(derived, ptype, length)
 
 
+def random_password(ptype: int, length: int) -> str:
+    """A random password (stored on the card, not derived): 64 bytes from the operating
+    system's CSPRNG, rendered like a derived password (render())."""
+    import secrets
+    validate_params("random", "", 0, ptype, length)
+    return render(secrets.token_bytes(DERIVED_SIZE), ptype, length)
+
+
+def generated_entropy(ptype: int, length: int) -> float:
+    """Bits of entropy of a password made by render() from uniform random bytes. For a
+    password string, a conservative count: length - n characters from the joined sets and
+    one from each of the n sets, ignoring the random positions of the latter. 64 bytes are
+    always enough: at most 64 * log2(94) = 420 bits are used."""
+    import math
+    if ptype == TYPE_BIP39:
+        return BIP39_WORDS[length] * 8.0
+    sets = enabled_sets(ptype)
+    return (length - len(sets)) * math.log2(sum(len(c) for c in sets)) + sum(math.log2(len(c)) for c in sets)
+
+
 def hmac_derive(master_password: bytes, salt: bytes) -> bytes:
     """What the card computes (HmacSha512 with the salt as key, the master password as
     message). Used by the mock card and in tests only."""

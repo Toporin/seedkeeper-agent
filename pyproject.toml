@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gui = ["PySide6-Essentials>=6.6"]
+gui = ["PySide6-Essentials>=6.6", "zxcvbn>=4.4"]  # zxcvbn: password strength in the generator
 test = ["pytest>=8"]
 sync = ["coincurve>=20", "websockets>=12"]  # Nostr sync of the derived passwords file
 

@@ -10,14 +10,17 @@ import threading
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
+                               QMessageBox, QProgressBar, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
                                QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
 from . import __version__
-from .derivation import describe_length, describe_type
+from .constants import MAX_FIELD_BYTES
+from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
+                         describe_length, describe_type, generated_entropy, random_password)
+from .strength import estimate_entropy, rating
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
 
 logger = logging.getLogger(__name__)
@@ -107,11 +110,85 @@ class ConfirmDialog(QDialog):
         layout.addWidget(buttons)
 
 
-class GeneratorDialog(QDialog):
-    """Random password, or one derived from the master password with its parameters."""
+def _eye_icon(hidden: bool) -> QIcon:
+    """Show/hide password icon: an eye, crossed out while the password is visible."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    color = QApplication.palette().color(QPalette.WindowText)
+    painter.setPen(QPen(color, 2.5))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawEllipse(3, 9, 26, 14)
+    painter.setBrush(color)
+    painter.drawEllipse(12, 12, 8, 8)
+    if not hidden:
+        painter.drawLine(5, 27, 27, 5)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class _RenderOptions:
+    """Type, character sets, length and words rows of a form (derived and random passwords)."""
 
     SETS = (("a-z", 1), ("A-Z", 2), ("0-9", 4), ("!#$%...", 8))
     WORDS = (12, 18, 24)
+
+    def __init__(self, form: QFormLayout, ptype: int, length: int, on_change: Callable[[], None]):
+        self.form = form
+        self.kind = QComboBox()
+        self.kind.addItems(["Password", "BIP39 mnemonic"])
+        form.addRow("Type:", self.kind)
+        self.sets_row = QWidget()
+        sets_layout = QHBoxLayout(self.sets_row)
+        sets_layout.setContentsMargins(0, 0, 0, 0)
+        self.sets = []
+        for text, bit in self.SETS:
+            box = QCheckBox(text)
+            box.setChecked(bool(ptype & bit) if ptype else True)
+            sets_layout.addWidget(box)
+            self.sets.append((box, bit))
+        form.addRow("Characters:", self.sets_row)
+        self.length = QSpinBox()
+        self.length.setRange(MIN_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH)
+        self.length.setValue(length if ptype else DEFAULT_PASSWORD_LENGTH)
+        form.addRow("Length:", self.length)
+        self.words = QComboBox()
+        self.words.addItems([str(w) for w in self.WORDS])
+        self.words.setCurrentText(str(length if ptype == 0 else 12))
+        form.addRow("Words:", self.words)
+        self.kind.setCurrentIndex(1 if ptype == 0 else 0)
+        self.kind.currentIndexChanged.connect(on_change)
+        for box, _ in self.sets:
+            box.toggled.connect(on_change)
+        self.length.valueChanged.connect(on_change)
+        self.words.currentIndexChanged.connect(on_change)
+        self.update_rows()
+
+    @property
+    def bip39(self) -> bool:
+        return self.kind.currentIndex() == 1
+
+    def mask(self) -> int:
+        return sum(bit for box, bit in self.sets if box.isChecked())
+
+    def valid(self) -> bool:
+        return self.bip39 or self.mask() != 0
+
+    def ptype(self) -> int:
+        return 0 if self.bip39 else self.mask()
+
+    def length_value(self) -> int:
+        return int(self.words.currentText()) if self.bip39 else self.length.value()
+
+    def update_rows(self) -> None:
+        for widget in (self.length, self.sets_row):
+            self.form.setRowVisible(widget, not self.bip39)
+        self.form.setRowVisible(self.words, self.bip39)
+
+
+class GeneratorDialog(QDialog):
+    """Random password, or one derived from the master password with its parameters."""
 
     def __init__(self, request: GeneratorRequest):
         super().__init__()
@@ -137,28 +214,7 @@ class GeneratorDialog(QDialog):
         self.counter.setRange(0, 2 ** 31 - 1)
         self.counter.setValue(min(request.counter, 2 ** 31 - 1))
         form.addRow("Counter:", self.counter)
-        self.kind = QComboBox()
-        self.kind.addItems(["Password", "BIP39 mnemonic"])
-        form.addRow("Type:", self.kind)
-        sets_row = QWidget()
-        sets_layout = QHBoxLayout(sets_row)
-        sets_layout.setContentsMargins(0, 0, 0, 0)
-        self.sets = []
-        for text, bit in self.SETS:
-            box = QCheckBox(text)
-            box.setChecked(bool(request.ptype & bit) if request.ptype else True)
-            sets_layout.addWidget(box)
-            self.sets.append((box, bit))
-        form.addRow("Characters:", sets_row)
-        self.length = QSpinBox()
-        self.length.setRange(4, 64)
-        self.length.setValue(request.length if request.ptype else 16)
-        form.addRow("Length:", self.length)
-        self.words = QComboBox()
-        self.words.addItems([str(w) for w in self.WORDS])
-        self.words.setCurrentText(str(request.length if request.ptype == 0 else 12))
-        form.addRow("Words:", self.words)
-        self._form = form
+        self.options = _RenderOptions(form, request.ptype, request.length, self._update)
         layout.addWidget(self.params)
         if request.existing:
             layout.addWidget(QLabel("A derived password is already saved for this login: the counter was "
@@ -167,7 +223,46 @@ class GeneratorDialog(QDialog):
             note = QLabel("A master password will first be created on the card.")
             note.setWordWrap(True)
             layout.addWidget(note)
+
         layout.addWidget(self.random)
+        self.random_params = QWidget()
+        random_form = QFormLayout(self.random_params)
+        self.random_options = _RenderOptions(random_form, DEFAULT_TYPE, request.random_length, self._regenerate)
+        password_row = QWidget()
+        password_layout = QHBoxLayout(password_row)
+        password_layout.setContentsMargins(0, 0, 0, 0)
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setMaxLength(MAX_FIELD_BYTES)
+        self.password.setMinimumWidth(260)
+        self.reveal = self.password.addAction(_eye_icon(hidden=True), QLineEdit.TrailingPosition)
+        self.reveal.setToolTip("Show the password")
+        self.reveal.triggered.connect(self._toggle_reveal)
+        self.password.textChanged.connect(self._password_changed)
+        password_layout.addWidget(self.password)
+        self.generate = QPushButton("Generate")
+        self.generate.setToolTip("Generate a new random password")
+        self.generate.setAutoDefault(False)
+        self.generate.clicked.connect(self._regenerate)
+        password_layout.addWidget(self.generate)
+        random_form.addRow("Password:", password_row)
+        strength_row = QWidget()
+        strength_layout = QHBoxLayout(strength_row)
+        strength_layout.setContentsMargins(0, 0, 0, 0)
+        self.strength_bar = QProgressBar()
+        self.strength_bar.setRange(0, 128)
+        self.strength_bar.setTextVisible(False)
+        self.strength_bar.setFixedHeight(8)
+        self.strength = QLabel("")
+        strength_layout.addWidget(self.strength_bar, 1)
+        strength_layout.addWidget(self.strength)
+        random_form.addRow("Strength:", strength_row)
+        layout.addWidget(self.random_params)
+        self._generated = ""  # the last generated password, rated by how it was made
+        self._strength_timer = QTimer(self)  # zxcvbn can take a while on long input: wait for a pause
+        self._strength_timer.setSingleShot(True)
+        self._strength_timer.setInterval(250)
+        self._strength_timer.timeout.connect(self._update_strength)
 
         self.error = QLabel("")
         self.error.setStyleSheet("color: #c62828")
@@ -177,34 +272,74 @@ class GeneratorDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
 
-        self.kind.setCurrentIndex(1 if request.ptype == 0 else 0)
         for widget in (self.derived, self.random):
             widget.toggled.connect(self._update)
-        self.kind.currentIndexChanged.connect(self._update)
-        for box, _ in self.sets:
-            box.toggled.connect(self._update)
+        self._regenerate()
+
+    def _toggle_reveal(self):
+        hidden = self.password.echoMode() == QLineEdit.Password
+        self.password.setEchoMode(QLineEdit.Normal if hidden else QLineEdit.Password)
+        self.reveal.setIcon(_eye_icon(hidden=not hidden))
+        self.reveal.setToolTip("Hide the password" if hidden else "Show the password")
+
+    def _regenerate(self):
+        """A new random password with the random options (they changed, or Generate)."""
+        self.random_options.update_rows()
+        if self.random_options.valid():
+            self._generated = random_password(self.random_options.ptype(), self.random_options.length_value())
+            self.password.setText(self._generated)
         self._update()
 
-    def _mask(self) -> int:
-        return sum(bit for box, bit in self.sets if box.isChecked())
+    def _password_changed(self):
+        if self.password.text() == self._generated:
+            self._update_strength()
+        else:
+            self._strength_timer.start()
+        self._update()
+
+    def _update_strength(self):
+        self._strength_timer.stop()
+        text = self.password.text()
+        if text and text == self._generated:
+            bits = generated_entropy(self.random_options.ptype(), self.random_options.length_value())
+            note = ""
+        else:
+            bits = estimate_entropy(text)
+            note = ", estimated"
+        if bits is None:
+            self.strength_bar.setValue(0)
+            self.strength.setText("unknown (install zxcvbn)")
+            return
+        name, colour = rating(bits)
+        self.strength_bar.setValue(min(int(bits), 128))
+        self.strength_bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {colour}; }}")
+        self.strength.setText(f'<span style="color: {colour}"><b>{name}</b></span> '
+                              f"(about {int(bits)} bits{note})")
 
     def _update(self):
-        self.params.setEnabled(self.derived.isChecked())
-        bip39 = self.kind.currentIndex() == 1
-        for widget in (self.length, self.sets[0][0].parentWidget()):
-            self._form.setRowVisible(widget, not bip39)
-        self._form.setRowVisible(self.words, bip39)
-        ok = not self.derived.isChecked() or bip39 or self._mask() != 0
-        self.error.setText("" if ok else "Choose at least one set of characters.")
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(ok)
+        self.options.update_rows()
+        self.random_options.update_rows()
+        derived = self.derived.isChecked()
+        self.params.setEnabled(derived)
+        self.random_params.setEnabled(not derived)
+        if derived:
+            error = "" if self.options.valid() else "Choose at least one set of characters."
+        elif not self.random_options.valid():
+            error = "Choose at least one set of characters."
+        elif not self.password.text():
+            error = "Enter a password, or click Generate."
+        elif len(self.password.text().encode("utf-8")) > MAX_FIELD_BYTES:
+            error = f"The password is longer than {MAX_FIELD_BYTES} bytes."
+        else:
+            error = ""
+        self.error.setText(error)
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(not error)
 
     def choice(self) -> GeneratorChoice:
         if not self.derived.isChecked():
-            return GeneratorChoice(derived=False)
-        bip39 = self.kind.currentIndex() == 1
+            return GeneratorChoice(derived=False, password=self.password.text())
         return GeneratorChoice(derived=True, login=self.login.text(), counter=self.counter.value(),
-                               ptype=0 if bip39 else self._mask(),
-                               length=int(self.words.currentText()) if bip39 else self.length.value())
+                               ptype=self.options.ptype(), length=self.options.length_value())
 
 
 class DerivedAccountsDialog(QDialog):

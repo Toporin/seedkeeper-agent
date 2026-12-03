@@ -86,3 +86,34 @@ def test_mock_card_derives_like_the_applet():
     secure_only, _ = card.generate_master_password("other", b"", 64, EXPORT_SECURE_ONLY)
     with pytest.raises(CardError):
         card.derive_master_password(secure_only, salt)
+
+
+def test_random_password():
+    seen = {d.random_password(15, 20) for _ in range(50)}
+    assert len(seen) == 50
+    for password in seen:
+        assert len(password) == 20
+        assert all(any(c in chars for c in password) for chars in d.enabled_sets(15))
+    assert set(d.random_password(4, 64)) <= set(string.digits)
+    assert len(d.random_password(0, 24).split()) == 24
+    with pytest.raises(ValueError):
+        d.random_password(15, 3)
+
+
+def test_generated_entropy():
+    import math
+    assert d.generated_entropy(0, 12) == 128 and d.generated_entropy(0, 24) == 256
+    assert d.generated_entropy(4, 10) == pytest.approx(10 * math.log2(10))
+    # 16 characters from all sets: 12 from 94, then one of each set (26, 26, 10, 32)
+    assert d.generated_entropy(15, 16) == pytest.approx(12 * math.log2(94) + math.log2(26 * 26 * 10 * 32))
+    assert d.generated_entropy(15, 64) < 512  # the 64 random bytes are enough
+
+
+def test_strength_rating():
+    from seedkeeper_agent.strength import estimate_entropy, rating
+    assert [rating(b)[0] for b in (0, 39.9, 40, 74.9, 75, 99.9, 100, 500)] == \
+        ["poor", "poor", "weak", "weak", "good", "good", "excellent", "excellent"]
+    pytest.importorskip("zxcvbn")
+    assert estimate_entropy("") == 0
+    assert estimate_entropy("password123") < 40
+    assert estimate_entropy("x" * 200) is not None  # longer than zxcvbn accepts

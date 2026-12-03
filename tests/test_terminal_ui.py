@@ -81,5 +81,5 @@ def test_generator_and_choice():
                       (b"[15]: ", b"lud\n"), (b"Length (4-64) [16]: ", b"20\n"),
                       (b"Choice [1, empty to cancel]: ", b"2\n")], child=GENERATOR_CHILD, end=b"DONE")
     assert "master password will be created" in out
-    assert "GEN=GeneratorChoice(derived=True, login='alice', counter=5, ptype=7, length=20)" in out
+    assert "GEN=GeneratorChoice(derived=True, password='', login='alice', counter=5, ptype=7, length=20)" in out
     assert "CHOICE=1" in out

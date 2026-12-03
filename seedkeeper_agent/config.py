@@ -27,7 +27,7 @@ DEFAULT_SETTINGS = {
     "export_min_interval_seconds": 1.0,
     "export_burst_limit": 30,  # exports per burst window before blocking
     "export_burst_window_seconds": 300,
-    "password_generator_length": 24,
+    "password_generator_length": 16,
     "shim_autostart_agent": True,
     # Also sync the derived passwords file automatically through Nostr relays (needs '.[sync]');
     # the tray menu "Sync login databases..." works either way

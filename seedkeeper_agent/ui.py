@@ -27,6 +27,7 @@ class GeneratorRequest:
     length: int  # characters, or words for BIP39
     existing: bool  # a derived password is already saved for this domain and login
     master_exists: bool  # False: choosing a derived password creates the master password on the card
+    random_length: int = 16  # proposed length of a random password (setting password_generator_length)
 
 
 @dataclass
@@ -79,6 +80,7 @@ def describe_sync(report: SyncReport) -> str:
 @dataclass
 class GeneratorChoice:
     derived: bool  # False: a random password, stored on the card if saved
+    password: str = ""  # random: the password shown to the user (maybe edited); empty: the agent makes one
     login: str = ""
     counter: int = 0
     ptype: int = 15
@@ -265,7 +267,8 @@ class TerminalUserInterface(UserInterface):
             if answer is None or answer.strip().lower() in ("c", "cancel"):
                 return None
             if answer.strip().lower() in ("r", "random"):
-                return GeneratorChoice(derived=False)
+                from .derivation import DEFAULT_TYPE, random_password
+                return GeneratorChoice(derived=False, password=random_password(DEFAULT_TYPE, request.random_length))
             if not request.master_exists:
                 self._tty.write("A master password will be created on the card.\n")
             login = self._input(f"Login [{request.login}]: ")

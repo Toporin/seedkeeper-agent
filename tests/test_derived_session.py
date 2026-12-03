@@ -38,6 +38,19 @@ def test_random_by_default(unlocked, card):
     assert masters(card) == []  # nothing created for a random password
 
 
+def test_random_password_chosen_in_the_generator(unlocked, card, ui):
+    unlocked.config.settings["password_generator_length"] = 200  # proposed length kept within 4-64
+    ui.generator = lambda request: GeneratorChoice(derived=False, password="edited by the user")
+    assert unlocked.generate_password(URL, "alice", "t") == "edited by the user"
+    assert ui.generator_requests[-1].random_length == 64
+    assert masters(card) == []
+    unlocked.save_login(URL, "alice", "edited by the user", None, "t")  # stored on the card, no question
+    assert ui.choices == [] and isinstance(unlocked.find_logins(URL, None)[0]["sid"], int)
+    ui.generator = lambda request: GeneratorChoice(derived=False, password="x" * 256)
+    with pytest.raises(AgentError):
+        unlocked.generate_password(URL, "alice", "t")
+
+
 def test_generate_save_and_fill_derived(unlocked, card, ui):
     ui.generator = derived()
     password = unlocked.generate_password(URL, "alice", "t")

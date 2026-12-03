@@ -150,7 +150,7 @@ def test_unknown_client_id(handler):
 
 def test_generate_password(ext):
     password = ext.request("generate-password")["password"]
-    assert len(password) == 24
+    assert len(password) == 16
     assert generate_password(4) and len(generate_password(4)) == 12
 
 
@@ -195,7 +195,7 @@ def test_generate_password_derived(ext, unlocked, ui):
     from seedkeeper_agent.ui import GeneratorChoice
     ext.associate()
     random_pw = ext.request("generate-password")["password"]
-    assert len(random_pw) == 24 and ui.generator_requests == []
+    assert len(random_pw) == 16 and ui.generator_requests == []
 
     ui.generator = lambda r: GeneratorChoice(derived=True, login=r.login, counter=r.counter, ptype=7, length=20)
     reply = ext.request("generate-password", url="https://example.com/join", login="alice", keys=ext.keys())
