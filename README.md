@@ -13,7 +13,10 @@ browser extension ──native messaging──▶ shim ──local socket──�
   relays encrypted frames between the browser and the agent's socket.
 - The protocol is a subset of [keepassxc-protocol](https://github.com/keepassxreboot/keepassxc-browser/blob/develop/keepassxc-protocol.md):
   `get-logins` returns entries **without passwords**, and a new `get-credential` action returns one password after
-  the agent re-checks the site. Passkeys, groups, TOTP and Auto-Type are not supported.
+  the agent re-checks the site. A new `check-password` action tells the extension whether a submitted password is
+  the one saved for that login on the page (compared with the card's secret fingerprints, or a derivation: nothing is
+  exported), so it does not offer to save it again. `set-login` with the `uuid` of an entry with another login saves a
+  new entry rather than renaming that one. Passkeys, groups, TOTP and Auto-Type are not supported.
 
 ## Install for development (Linux, macOS)
 

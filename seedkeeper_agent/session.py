@@ -23,7 +23,7 @@ from typing import Callable, Dict, List, Optional, Union
 
 from . import derivation, derived_store, matching, nostr_sync
 from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent, CardReset, PinBlocked,
-                   WrongPin)
+                   WrongPin, fingerprint_of)
 from .config import Config
 from .constants import EXPORT_ALLOWED, SECRET_TYPE_PASSWORD, ErrorCode
 from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, MasterPassword, entry_id
@@ -761,6 +761,42 @@ class Session:
         results.sort(key=lambda r: (-r["rank"], r["login"]))
         return results
 
+    def check_password(self, url: str, submit_url: Optional[str], login: str, password: str,
+                       requester: str) -> bool:
+        """check-password: whether `password` is the one saved for `login` on this page (any
+        login if empty), so the browser does not offer to save it again. Nothing is exported:
+        a card entry is compared through its fingerprint (the first 4 bytes of SHA-256 of the
+        secret data, in the index since unlock); a derived entry is derived and compared here.
+        The answer only concerns entries matching the page, whose site gets these passwords at
+        login anyway."""
+        self.card_id()
+        if not password:
+            return False
+        login = (login or "").strip()
+        try:
+            fingerprint = fingerprint_of(encode_password(password))
+        except SecretFormatError:
+            return False  # too long to be stored on the card
+        known = any(entry.fingerprint == fingerprint
+                    for entry in list(self._index.values())
+                    if (not login or entry.login == login) and matching.match_entry(url, submit_url, entry.urls))
+        if not known:
+            digest = hashlib.sha256(password.encode("utf-8")).digest()
+            for _, fp, entry, _ in self.derived.find(url, submit_url):
+                if login and entry.login != login:
+                    continue
+                self._rate_limit()  # paces card derivations like exports, without counting as one
+                raw = self._derive(fp, derivation.build_salt(entry.domain, entry.login, entry.counter))
+                rendered = derivation.render(raw, entry.ptype, entry.length)
+                if hmac.compare_digest(hashlib.sha256(rendered.encode("utf-8")).digest(), digest):
+                    known = True
+                    break
+        self.touch()
+        page = matching.parse_url(url)
+        audit.info("password check on %s, requested by %s: %s", page.host if page else "?", requester,
+                   "saved" if known else "not saved")
+        return known
+
     def _rate_limit(self) -> None:
         settings = self.config.settings
         now = self._clock()
@@ -907,6 +943,12 @@ class Session:
             old = self._index.get(sid)
             if old is None or matching.match_entry(url, None, old.urls) is None:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Entry to update does not match this site")
+        old_login = old.login if old is not None else old_derived[1].login if old_derived is not None else None
+        if old_login is not None and old_login != login:
+            # An update only changes the password: another login is another account, saved as a
+            # new entry, and the existing one is kept.
+            logger.info("set-login names an entry with another login: saved as a new entry")
+            old = old_derived = None
 
         domain = matching.compact_domain(url)
         site = matching.display_host(page.host)

@@ -212,3 +212,47 @@ def test_generate_password_derived(ext, unlocked, ui):
 def test_generate_password_with_url_needs_association(ext, unlocked, ui):
     reply = ext.request("generate-password", url="https://example.com/", login="", keys=[{"id": "x", "key": "y"}])
     assert reply["errorCode"] == ErrorCode.ASSOCIATION_FAILED
+
+
+def check(ext, password, login="alice", url="https://github.com/login"):
+    return ext.request("check-password", url=url, login=login, password=password, id=ext.assoc_id, keys=ext.keys())
+
+
+def test_check_password_of_card_entries(ext, card, unlocked):
+    ext.associate()
+    save(ext)
+    before = card.export_count
+    assert check(ext, "s3cret!")["known"] == "true"
+    assert check(ext, "s3cret!", login="")["known"] == "true"  # password-only step
+    assert check(ext, "other")["known"] == "false"
+    assert check(ext, "s3cret!", login="bob")["known"] == "false"
+    assert check(ext, "s3cret!", url="https://evil.net/")["known"] == "false"
+    assert check(ext, "x" * 300)["known"] == "false"  # cannot be on the card
+    assert card.export_count == before  # compared through the fingerprints: nothing exported
+    reply = ext.request("check-password", url="https://github.com/", login="alice", password="s3cret!")
+    assert reply["errorCode"] == ErrorCode.ASSOCIATION_FAILED  # needs the keys
+    unlocked.lock("test")
+    assert check(ext, "s3cret!")["errorCode"] == ErrorCode.DATABASE_NOT_OPENED
+
+
+def test_check_password_of_derived_entries(ext, card, unlocked, ui):
+    from seedkeeper_agent.ui import GeneratorChoice
+    ext.associate()
+    ui.generator = lambda r: GeneratorChoice(True, r.login, r.counter, r.ptype, r.length)
+    url = "https://github.com/login"
+    password = ext.request("generate-password", url=url, login="alice", keys=ext.keys())["password"]
+    assert check(ext, password)["known"] == "false"  # generated, not saved yet
+    save(ext, password=password)
+    assert check(ext, password)["known"] == "true"
+    assert check(ext, password + "x")["known"] == "false"
+
+
+def test_update_with_another_login_saves_a_new_entry(ext, card):
+    ext.associate()
+    save(ext)
+    sid = ext.request("get-logins", url="https://github.com/", keys=ext.keys())["entries"][0]["uuid"]
+    assert save(ext, login="bob", password="b0b-pass", uuid=sid)["error"] == "success"
+    entries = ext.request("get-logins", url="https://github.com/", keys=ext.keys())["entries"]
+    assert sorted(e["login"] for e in entries) == ["alice", "bob"]
+    assert sid in [e["uuid"] for e in entries]  # alice's entry is kept
+    assert len(card.list_headers()) == 2

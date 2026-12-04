@@ -3,6 +3,7 @@
 Changes from KeePassXC:
 - get-logins returns entries without passwords (uuid = secret ID).
 - get-credential (new) returns one password, after the agent re-checks the match.
+- check-password (new) tells whether a submitted password is the one saved for the login.
 - get-databasehash returns SHA-256 of the card's authentikey.
 - passkeys, groups, TOTP and Auto-Type are not supported.
 
@@ -270,6 +271,18 @@ class ProtocolHandler:
         manual = message.get("manual") == "true"
         credential = self.session.get_credential(sid, url, submit_url, manual, browser)
         return {"uuid": str(sid), "login": credential.login, "password": credential.password, "hash": card_id}
+
+    def _do_check_password(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        url = self._str(message, "url")
+        submit_url = self._str(message, "submitUrl", required=False)
+        login = message.get("login") or ""
+        password = message.get("password") or ""
+        if not isinstance(login, str) or not isinstance(password, str):
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, "Invalid login or password")
+        known = self.session.check_password(url, submit_url, login, password, browser)
+        return {"known": "true" if known else "false", "hash": card_id}
 
     def _do_set_login(self, message, request, browser):
         self._hash_or_unlock(request, browser)

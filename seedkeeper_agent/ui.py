@@ -80,11 +80,11 @@ def describe_sync(report: SyncReport) -> str:
 @dataclass
 class GeneratorChoice:
     derived: bool  # False: a random password, stored on the card if saved
-    password: str = ""  # random: the password shown to the user (maybe edited); empty: the agent makes one
     login: str = ""
     counter: int = 0
     ptype: int = 15
     length: int = 16
+    password: str = ""  # random: the password shown to the user (maybe edited); empty: the agent makes one
 
 
 def parse_charset_mask(text: str) -> int:
