@@ -12,11 +12,13 @@ from typing import Callable, Optional
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QRadioButton, QSpinBox, QSystemTrayIcon,
-                               QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
+                               QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog,
+                               QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QRadioButton, QSpinBox, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
+                               QTextBrowser, QVBoxLayout, QWidget)
 
 from . import __version__
+from .config import APPROVAL_MODES, DEFAULT_SETTINGS, SETTING_HINTS, Config
 from .constants import MAX_FIELD_BYTES
 from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
                          describe_length, describe_type, generated_entropy, random_password)
@@ -24,6 +26,7 @@ from .strength import rating
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface, describe_memory
 
 logger = logging.getLogger(__name__)
+audit = logging.getLogger("seedkeeper_agent.audit")
 
 HELP_URL = "https://seedkeeper.io/seedkeeper-agent"
 REPOSITORY_URL = "https://github.com/Toporin/Seedkeeper-agent"
@@ -511,6 +514,194 @@ def describe_applet_version(version) -> str:
     return f"{protocol_major_version}.{protocol_minor_version}-{applet_major_version}.{applet_minor_version}"
 
 
+class SettingsDialog(QDialog):
+    """Tray menu "Settings...": the settings of config.json, and removal of the browser
+    associations and remembered approvals. Nothing is written before "Save changes"."""
+
+    LABELS = {
+        "idle_timeout_minutes": "Lock after inactivity (minutes)",
+        "approval_mode": "Confirm password fills",
+        "prompt_pin_on_card_insert": "Ask for the PIN when the card is inserted",
+        "lock_when_browsers_closed": "Lock when browsers are closed",
+        "browsers_closed_grace_seconds": "Delay before locking (seconds)",
+        "export_min_interval_seconds": "Minimum delay between password reads (seconds)",
+        "export_burst_limit": "Maximum password reads per window",
+        "export_burst_window_seconds": "Window of that maximum (seconds)",
+        "password_generator_length": "Random password length",
+        "shim_autostart_agent": "Start the agent when a browser needs it",
+        "nostr_sync": "Sync derived accounts automatically (Nostr)",
+        "nostr_relays": "Nostr relays",
+        "passkeys": "Passkeys of a Seedkeeper Pro (Linux)",
+    }
+    RANGES = {
+        "idle_timeout_minutes": (0, 1440),
+        "browsers_closed_grace_seconds": (0, 3600),
+        "export_burst_limit": (1, 10000),
+        "export_burst_window_seconds": (1, 86400),
+        "password_generator_length": (MIN_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH),
+        "export_min_interval_seconds": (0.0, 60.0),
+    }
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.config = config
+        self.setWindowTitle("Seedkeeper - Settings")
+        self.clear_associations = False
+        self.clear_approvals = False
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.widgets = {}
+        for key, default in DEFAULT_SETTINGS.items():
+            hint = SETTING_HINTS.get(key, "")
+            label = self.LABELS.get(key, key)
+            if isinstance(default, bool):
+                widget = QCheckBox(label)
+                widget.setToolTip(hint)
+                form.addRow(widget)
+            else:
+                if key == "approval_mode":
+                    widget = QComboBox()
+                    widget.addItems(APPROVAL_MODES)
+                elif isinstance(default, int):
+                    widget = QSpinBox()
+                    widget.setRange(*self.RANGES.get(key, (0, 1_000_000)))
+                elif isinstance(default, float):
+                    widget = QDoubleSpinBox()
+                    widget.setRange(*self.RANGES.get(key, (0.0, 1_000_000.0)))
+                    widget.setDecimals(1)
+                    widget.setSingleStep(0.5)
+                elif isinstance(default, list):
+                    widget = QPlainTextEdit()
+                    widget.setFixedHeight(widget.fontMetrics().lineSpacing() * 6)
+                else:
+                    widget = QLineEdit()
+                widget.setToolTip(hint)
+                row_label = QLabel(label)
+                row_label.setToolTip(hint)
+                form.addRow(row_label, widget)
+            self.widgets[key] = widget
+        layout.addLayout(form)
+        self.set_values(config.settings)
+
+        stored = QGroupBox("Browsers and approvals")
+        stored_layout = QFormLayout(stored)
+        self.associations_label = QLabel()
+        self.associations_button = QPushButton("Remove all associations")
+        self.associations_button.setToolTip("Forget every browser connected to the agent. Each browser must then "
+                                            "click Connect in the extension and be accepted again.")
+        self.associations_button.clicked.connect(self.remove_associations)
+        stored_layout.addRow(self.associations_label, self.associations_button)
+        self.approvals_label = QLabel()
+        self.approvals_button = QPushButton("Remove all approvals")
+        self.approvals_button.setToolTip("Forget every \"Remember for this site\" answer: the first fill of each "
+                                         "entry on each site is confirmed again (setting \"first\").")
+        self.approvals_button.clicked.connect(self.remove_approvals)
+        stored_layout.addRow(self.approvals_label, self.approvals_button)
+        layout.addWidget(stored)
+        self._show_counts()
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QHBoxLayout()
+        reset = QPushButton("Reset Config")
+        reset.setToolTip("Restore the default settings and remove all associations and approvals "
+                         "(written when you click Save changes).")
+        reset.clicked.connect(self.reset_config)
+        save = QPushButton("Save changes")
+        save.setDefault(True)
+        save.clicked.connect(self.save)
+        close = QPushButton("Close")
+        close.setToolTip("Close without saving the changes.")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(reset)
+        buttons.addStretch()
+        buttons.addWidget(save)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+    def set_values(self, settings: dict) -> None:
+        for key, widget in self.widgets.items():
+            value = settings.get(key, DEFAULT_SETTINGS[key])
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QComboBox):
+                widget.setCurrentText(str(value))
+            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+                widget.setValue(value)
+            elif isinstance(widget, QPlainTextEdit):
+                widget.setPlainText("\n".join(value))
+            else:
+                widget.setText(str(value))
+
+    def values(self) -> dict:
+        result = {}
+        for key, widget in self.widgets.items():
+            if isinstance(widget, QCheckBox):
+                result[key] = widget.isChecked()
+            elif isinstance(widget, QComboBox):
+                result[key] = widget.currentText()
+            elif isinstance(widget, QSpinBox):
+                result[key] = widget.value()
+            elif isinstance(widget, QDoubleSpinBox):
+                result[key] = float(widget.value())
+            elif isinstance(widget, QPlainTextEdit):
+                result[key] = [line.strip() for line in widget.toPlainText().splitlines() if line.strip()]
+            else:
+                result[key] = widget.text()
+        return result
+
+    def _show_counts(self) -> None:
+        def describe(count, what, cleared):
+            text = f"{count} {what}{'s' if count != 1 else ''}"
+            return f"{text}: removed when you save" if cleared and count else text
+        self.associations_label.setText(describe(self.config.association_count(), "browser association",
+                                                 self.clear_associations))
+        self.approvals_label.setText(describe(self.config.approval_count(), "remembered approval",
+                                              self.clear_approvals))
+        self.associations_button.setEnabled(not self.clear_associations and self.config.association_count() > 0)
+        self.approvals_button.setEnabled(not self.clear_approvals and self.config.approval_count() > 0)
+
+    def remove_associations(self) -> None:
+        self.clear_associations = True
+        self._show_counts()
+
+    def remove_approvals(self) -> None:
+        self.clear_approvals = True
+        self._show_counts()
+
+    def ask(self, title: str, text: str) -> bool:
+        return QMessageBox.question(self, f"Seedkeeper - {title}", text) == QMessageBox.Yes
+
+    def reset_config(self) -> None:
+        if not self.ask("Reset Config", "Restore the default settings, and remove all browser associations and "
+                                        "remembered approvals?\nNothing is written before you click Save changes."):
+            return
+        self.set_values(DEFAULT_SETTINGS)
+        self.clear_associations = self.clear_approvals = True
+        self._show_counts()
+        self.status.setText("Default configuration restored in this window: click Save changes to write it.")
+
+    def has_changes(self) -> bool:
+        current = {k: self.config.settings.get(k) for k in DEFAULT_SETTINGS}
+        return self.values() != current or self.clear_associations or self.clear_approvals
+
+    def save(self) -> None:
+        try:
+            self.config.apply(self.values(), self.clear_associations, self.clear_approvals)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Seedkeeper - Settings", f"The settings were not saved: {exc}")
+            return
+        audit.info("settings saved from the tray%s%s", ", associations removed" if self.clear_associations else "",
+                    ", approvals removed" if self.clear_approvals else "")
+        self.accept()
+
+    def reject(self) -> None:
+        if self.has_changes() and not self.ask("Settings", "Close without saving the changes?"):
+            return
+        super().reject()
+
+
 class AboutDialog(QDialog):
     def __init__(self, applet_version=None):
         """applet_version: of the inserted Seedkeeper card (CardBackend.applet_version()), or None."""
@@ -548,6 +739,7 @@ class QtUserInterface(UserInterface):
         self.on_list_derived: Optional[Callable[[], None]] = None
         self.on_sync: Optional[Callable[[], None]] = None
         self.on_about: Optional[Callable[[], None]] = None  # reads the card, then calls show_about()
+        self.config: Optional[Config] = None  # edited by the Settings window
         self.on_quit: Optional[Callable[[], None]] = None
 
     def setup_tray(self):
@@ -569,6 +761,9 @@ class QtUserInterface(UserInterface):
             action.triggered.connect(lambda checked=False, a=attr: self._callback(a))
             menu.addAction(action)
         menu.addSeparator()
+        settings_action = QAction("Settings...", menu)
+        settings_action.triggered.connect(self.show_settings)
+        menu.addAction(settings_action)
         about_action = QAction("About", menu)
         about_action.triggered.connect(lambda: self.on_about() if self.on_about else self.show_about())
         menu.addAction(about_action)
@@ -578,6 +773,15 @@ class QtUserInterface(UserInterface):
         self._menu = menu
         self.tray.setContextMenu(menu)
         self.tray.show()
+
+    def show_settings(self):
+        """Tray menu "Settings..." (on the GUI thread)."""
+        if self.config is None:
+            return
+        dialog = SettingsDialog(self.config)
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.exec()
 
     def show_about(self, applet_version=None):
         """Tray menu "About", with the version of the inserted card's applet if known."""

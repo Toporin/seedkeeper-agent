@@ -180,3 +180,56 @@ print(json.dumps({"rows": rows(dialog.table), "labels": labels(dialog), "empty":
     assert "Secrets on the card: 5 (all types)" in result["labels"]
     assert "Memory" not in result["empty"]  # not read: no line
     assert "No password is stored" in result["empty"] and result["empty_table"] is True
+
+
+def test_settings_dialog(tmp_path):
+    path = tmp_path / "config.json"
+    result = run_qt(f"""
+from seedkeeper_agent.config import Config, DEFAULT_SETTINGS
+from seedkeeper_agent.qt_ui import SettingsDialog
+config = Config({str(path)!r})
+config.add_association("card", "chrome", "key", "Chrome")
+config.set_approval("card", "0a1b2c3d", "example.com", "allow")
+
+# every setting has a widget with a hint, filled from the config
+dialog = SettingsDialog(config)
+hints = all(w.toolTip() for w in dialog.widgets.values())
+shown = dialog.values() == {{k: config.settings[k] for k in DEFAULT_SETTINGS}}
+unchanged = not dialog.has_changes()
+
+# edits and removals are only written by Save changes
+dialog.widgets["idle_timeout_minutes"].setValue(7)
+dialog.widgets["approval_mode"].setCurrentText("always")
+dialog.widgets["nostr_relays"].setPlainText("wss://one.example\\n\\n wss://two.example ")
+dialog.remove_approvals()
+staged = labels(dialog)
+dialog.ask = lambda title, text: True  # "Close without saving?" -> yes
+dialog.reject()
+not_written = config.settings["idle_timeout_minutes"] == 15 and config.approval_count() == 1
+
+dialog = SettingsDialog(config)
+dialog.widgets["idle_timeout_minutes"].setValue(7)
+dialog.widgets["nostr_relays"].setPlainText("wss://one.example\\n\\n wss://two.example ")
+dialog.remove_approvals()
+dialog.save()
+saved = Config({str(path)!r})
+after_save = {{"idle": saved.settings["idle_timeout_minutes"], "relays": saved.settings["nostr_relays"],
+              "approvals": saved.approval_count(), "associations": saved.association_count()}}
+
+# Reset Config: defaults and both removals, written on save
+dialog = SettingsDialog(saved)
+dialog.ask = lambda title, text: True
+dialog.reset_config()
+dialog.save()
+reset = Config({str(path)!r})
+print(json.dumps({{"hints": hints, "shown": shown, "unchanged": unchanged, "staged": staged,
+                   "not_written": not_written, **after_save,
+                   "reset": reset.settings == DEFAULT_SETTINGS and reset.association_count() == 0}}))
+""")
+    assert result["hints"] and result["shown"] and result["unchanged"]
+    assert "1 remembered approval: removed when you save" in result["staged"]
+    assert "1 browser association" in result["staged"]
+    assert result["not_written"]
+    assert result["idle"] == 7 and result["relays"] == ["wss://one.example", "wss://two.example"]
+    assert result["approvals"] == 0 and result["associations"] == 1
+    assert result["reset"]

@@ -96,6 +96,7 @@ def cmd_run(args) -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     ui = QtUserInterface(app)
+    ui.config = config
     session = Session(card, config, ui)
     server = AgentServer(session, socket_address())
     loop = asyncio.new_event_loop()

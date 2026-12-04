@@ -38,6 +38,64 @@ DEFAULT_SETTINGS = {
     "passkeys": True,
 }
 
+# Shown as hints in the Settings window (qt_ui.SettingsDialog)
+SETTING_HINTS = {
+    "idle_timeout_minutes": "Lock the card after this many minutes without any request from a browser. "
+                            "0: never lock for inactivity.",
+    "approval_mode": "When to ask before filling a password:\n"
+                     "always: confirm every fill;\n"
+                     "first: confirm the first fill of each entry on each site (\"Remember for this site\");\n"
+                     "never: fill without asking.",
+    "prompt_pin_on_card_insert": "Open the PIN window as soon as the card is inserted.",
+    "lock_when_browsers_closed": "Lock the card when no browser has been connected for the delay below.",
+    "browsers_closed_grace_seconds": "Delay, in seconds, before locking once all browsers are closed "
+                                     "(with \"Lock when browsers are closed\").",
+    "export_min_interval_seconds": "Minimum delay, in seconds, between two passwords read from the card.",
+    "export_burst_limit": "Refuse, and alert, above this many passwords read from the card within the "
+                          "window below: protects against a page or extension draining the card.",
+    "export_burst_window_seconds": "Length, in seconds, of the window counted by the limit above.",
+    "password_generator_length": "Length of new random passwords: proposed in the password generator, or used "
+                                 "when one is made without asking.",
+    "shim_autostart_agent": "Start the agent when a browser needs it and it is not running.",
+    "nostr_sync": "Also sync the database of derived password accounts through Nostr relays automatically, at "
+                  "unlock and after each change (needs the 'sync' extra). The tray menu \"Sync login "
+                  "databases...\" works either way.",
+    "nostr_relays": "Nostr relays used to sync the database of derived password accounts, one per line "
+                    "(wss://...).",
+    "passkeys": "Linux: let browsers use the passkeys of a Seedkeeper Pro card through a virtual FIDO device "
+                "(needs 'seedkeeper-agent passkeys-setup' once). Takes effect when the agent restarts.",
+}
+
+
+def validate_settings(settings: dict) -> Dict[str, object]:
+    """Checked copy of `settings` (every key of DEFAULT_SETTINGS). Raises ValueError."""
+    result = {}
+    for key, default in DEFAULT_SETTINGS.items():
+        if key not in settings:
+            raise ValueError(f"{key}: missing")
+        value = settings[key]
+        if isinstance(default, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(default, int):
+            ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        elif isinstance(default, float):
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+            value = float(value)
+        elif isinstance(default, list):
+            ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+            value = list(value)
+        else:
+            ok = isinstance(value, str)
+        if not ok:
+            raise ValueError(f"{key}: invalid value {value!r}")
+        result[key] = value
+    if result["approval_mode"] not in APPROVAL_MODES:
+        raise ValueError(f"approval_mode: one of {', '.join(APPROVAL_MODES)}")
+    for relay in result["nostr_relays"]:
+        if not relay.startswith(("wss://", "ws://")):
+            raise ValueError(f"nostr_relays: {relay!r} is not a wss:// address")
+    return result
+
 
 class Config:
     def __init__(self, path: Optional[Path] = None):
@@ -73,6 +131,24 @@ class Config:
             with os.fdopen(fd, "w") as f:
                 json.dump(data, f, indent=2)
             os.replace(tmp, self.path)
+
+    def apply(self, settings: dict, clear_associations: bool = False, clear_approvals: bool = False) -> None:
+        """Settings window: replace the settings (validated first, raises ValueError), and remove
+        all browser associations or remembered approvals if asked; then save."""
+        checked = validate_settings(settings)
+        with self._lock:
+            self.settings.update(checked)
+            if clear_associations:
+                self.associations = {}
+            if clear_approvals:
+                self.approvals = {}
+        self.save()
+
+    def association_count(self) -> int:
+        return sum(len(a) for a in self.associations.values())
+
+    def approval_count(self) -> int:
+        return sum(len(a) for a in self.approvals.values())
 
     # associations
     def add_association(self, card_id: str, assoc_id: str, id_key: str, browser: str) -> None:

@@ -139,7 +139,7 @@ sudo .venv/bin/python -m seedkeeper_agent passkeys-setup --write
 (secret fingerprint or derived entry id + host). No password or PIN is written to disk. The sites and logins of
 derived passwords are in `derived-<fingerprint>.zenc`, encrypted with a key that only the card can derive.
 
-Settings (edit `config.json`, restart the agent):
+Settings: tray menu **Settings...** (hover a setting for its description; **Save changes** applies them at once, except `passkeys`, which needs a restart), or edit `config.json` and restart the agent. The window can also remove all browser associations or remembered approvals, and **Reset Config** restores the initial state; nothing is written before Save changes.
 
 | Setting | Default | |
 | --- | --- | --- |
