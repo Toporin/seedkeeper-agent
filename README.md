@@ -92,7 +92,8 @@ random one: type, character sets and length, a password you can show, regenerate
 that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
 master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
 and filled like the others. The tray menu's **List stored password accounts** shows the logins stored on the card
-(domain, login and secret fingerprint, read from the secret headers: no password is exported), and **List derived
+(domain, login and secret fingerprint, read from the secret headers: no password is exported), with the number of
+secrets of all types on the card and its free and total memory in bytes, and **List derived
 password accounts** shows, for each master password on the
 unlocked card, the saved domains and logins with their length, counter and character sets (never the passwords).
 **Sync login databases...** explains what is sent, then, if you click Sync, fetches the copy on the Nostr relays,

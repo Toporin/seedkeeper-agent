@@ -109,6 +109,14 @@ def parse_charset_mask(text: str) -> int:
     return mask
 
 
+def describe_memory(memory: Optional[dict]) -> List[str]:
+    """Lines about the secrets and memory of the card (List stored password accounts)."""
+    if not memory:
+        return []
+    return [f"Secrets on the card: {memory.get('nb_secrets')} (all types)",
+            f"Memory available:  {memory.get('free_memory')}/{memory.get('total_memory')} bytes"]
+
+
 class UserInterface:
     def ask_pin(self, requester: str, tries_left: Optional[int], error: str = "",
                 cancel: Optional[threading.Event] = None) -> Optional[str]:
@@ -134,11 +142,14 @@ class UserInterface:
         """Random or derived password, and the derivation parameters. None if cancelled."""
         return GeneratorChoice(derived=False)
 
-    def show_stored_accounts(self, accounts: List[StoredAccount]) -> None:
-        """Show the logins stored on the card (no password)."""
+    def show_stored_accounts(self, accounts: List[StoredAccount], memory: Optional[dict] = None) -> None:
+        """Show the logins stored on the card (no password), and its memory status (dict of
+        CardBackend.memory_status(), None if it could not be read)."""
         logger.info("%d password accounts stored on the card", len(accounts))
         for a in accounts:
             logger.info("  %s  %s  %s", a.domain, a.login or "(no login)", a.fingerprint)
+        for line in describe_memory(memory):
+            logger.info("%s", line)
 
     def show_derived_accounts(self, groups: List[DerivedAccounts]) -> None:
         """Show the derived password accounts (no password)."""
@@ -330,6 +341,7 @@ class ScriptedUserInterface(UserInterface):
         self.generator_requests: List[GeneratorRequest] = []
         self.shown_accounts: List[List[DerivedAccounts]] = []
         self.shown_stored: List[List[StoredAccount]] = []
+        self.shown_memory: List[Optional[dict]] = []
         self.sync_reports: List[SyncReport] = []
         self.sync_progress: List[str] = []
         self.choices = []
@@ -359,8 +371,9 @@ class ScriptedUserInterface(UserInterface):
             return GeneratorChoice(derived=False)
         return self.generator(request)
 
-    def show_stored_accounts(self, accounts):
+    def show_stored_accounts(self, accounts, memory=None):
         self.shown_stored.append(accounts)
+        self.shown_memory.append(memory)
 
     def show_derived_accounts(self, groups):
         self.shown_accounts.append(groups)

@@ -21,7 +21,7 @@ from .constants import MAX_FIELD_BYTES
 from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
                          describe_length, describe_type, generated_entropy, random_password)
 from .strength import rating
-from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface
+from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface, describe_memory
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +334,7 @@ class StoredAccountsDialog(QDialog):
 
     COLUMNS = ("Domain", "Login", "Fingerprint")
 
-    def __init__(self, accounts):
+    def __init__(self, accounts, memory=None):
         super().__init__()
         self.setWindowTitle("Seedkeeper - Stored password accounts")
         self.resize(640, 420)
@@ -359,6 +359,8 @@ class StoredAccountsDialog(QDialog):
             table.horizontalHeader().setStretchLastSection(True)
             layout.addWidget(table)
             self.table = table
+        for line in describe_memory(memory):
+            layout.addWidget(QLabel(line))
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -643,9 +645,9 @@ class QtUserInterface(UserInterface):
             return dialog.choice() if dialog.exec() == QDialog.Accepted else None
         return self._call(show)
 
-    def show_stored_accounts(self, accounts):
+    def show_stored_accounts(self, accounts, memory=None):
         def show():
-            dialog = StoredAccountsDialog(accounts)
+            dialog = StoredAccountsDialog(accounts, memory)
             dialog.raise_()
             dialog.activateWindow()
             dialog.exec()

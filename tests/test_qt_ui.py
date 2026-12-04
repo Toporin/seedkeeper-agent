@@ -165,11 +165,15 @@ def test_stored_accounts_dialog():
 from seedkeeper_agent.qt_ui import StoredAccountsDialog
 from seedkeeper_agent.ui import StoredAccount
 dialog = StoredAccountsDialog([StoredAccount("mail.example.com", "bob", "0a1b2c3d"),
-                               StoredAccount("github.com", "alice", "94e6b209")])
+                               StoredAccount("github.com", "alice", "94e6b209")],
+                              {"nb_secrets": 5, "total_memory": 8192, "free_memory": 6001})
 empty = StoredAccountsDialog([])
 print(json.dumps({"rows": rows(dialog.table), "labels": labels(dialog), "empty": labels(empty),
                   "empty_table": empty.table is None}))
 """)
     assert result["rows"] == [["github.com", "alice", "94e6b209"], ["mail.example.com", "bob", "0a1b2c3d"]]
     assert "2 accounts" in result["labels"]
+    assert "Memory available:  6001/8192 bytes" in result["labels"]
+    assert "Secrets on the card: 5 (all types)" in result["labels"]
+    assert "Memory" not in result["empty"]  # not read: no line
     assert "No password is stored" in result["empty"] and result["empty_table"] is True

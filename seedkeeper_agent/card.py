@@ -125,6 +125,11 @@ class CardBackend:
         HMAC key (64 bytes). The card signs the result; the backend checks the signature."""
         raise NotImplementedError
 
+    def memory_status(self) -> Dict[str, int]:
+        """Secrets and memory of the card, as pysatochip's seedkeeper_get_status():
+        'nb_secrets', 'total_memory' and 'free_memory' (bytes)."""
+        raise NotImplementedError
+
     # FIDO2 applet (Seedkeeper Pro), used by the passkey bridge on Linux (passkeys.py).
     # The card has no logical channels: selecting the FIDO applet deselects the Seedkeeper
     # applet, which logs its PIN out.
@@ -161,6 +166,8 @@ class MockCard(CardBackend):
     (plaintext: for development only)."""
 
     MAX_TRIES = 5
+    TOTAL_MEMORY = 8192  # bytes; each secret uses its label, data and a header (approximation)
+    SECRET_OVERHEAD = 16
 
     def __init__(self, pin: str = "123456", path: Optional[Path] = None, present: bool = True):
         self._pin = pin
@@ -321,6 +328,12 @@ class MockCard(CardBackend):
             raise CardError("salt too long")
         self.derive_count += 1
         return hmac.new(bytes(salt), data[1:1 + data[0]], hashlib.sha512).digest()
+
+    def memory_status(self) -> Dict[str, int]:
+        self._require_unlocked()
+        used = sum(len(h.label) + len(d) + self.SECRET_OVERHEAD for h, d in self._secrets.values())
+        return {"nb_secrets": len(self._secrets), "total_memory": self.TOTAL_MEMORY,
+                "free_memory": max(self.TOTAL_MEMORY - used, 0)}
 
 
 def _is_card_reset(exc: Exception) -> bool:
@@ -643,6 +656,11 @@ class PysatochipCard(CardBackend):
         with self._lock:
             _, _, _, result = self._call(self._cc.seedkeeper_reset_secret, sid)
         return bool(result.get("is_reset"))
+
+    def memory_status(self) -> Dict[str, int]:
+        with self._lock:
+            _, _, _, status = self._call(self._cc.seedkeeper_get_status)
+        return {k: status[k] for k in ("nb_secrets", "total_memory", "free_memory")}
 
     @staticmethod
     def _status_error(sw1: int, sw2: int, what: str) -> CardError:

@@ -537,7 +537,13 @@ class Session:
             self.ui.notify("Stored password accounts", message)
             return
         audit.info("stored password accounts listed from the tray (%d)", len(accounts))
-        self.ui.show_stored_accounts(accounts)
+        try:
+            with self._card_lock:
+                memory = self.card.memory_status()
+        except CardError as exc:  # the list is still worth showing
+            logger.warning("cannot read the card's memory status: %s", exc)
+            memory = None
+        self.ui.show_stored_accounts(accounts, memory)
 
     def list_derived_accounts(self) -> List[DerivedAccounts]:
         """Derived passwords saved for each master password on the card that has some (from the

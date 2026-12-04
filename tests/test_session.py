@@ -285,6 +285,9 @@ def test_list_stored_accounts(unlocked, card, ui):
     assert accounts == [StoredAccount("github.com", "alice", fingerprints["alice"]),
                         StoredAccount("mail.example.com", "bob", fingerprints["bob"])]
     assert card.export_count == exports  # headers only
+    [memory] = ui.shown_memory
+    assert memory == card.memory_status() and memory["nb_secrets"] == 4
+    assert 0 < memory["free_memory"] < memory["total_memory"]
 
     unlocked.lock("test")
     unlocked.show_stored_accounts()
