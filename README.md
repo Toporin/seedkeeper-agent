@@ -101,6 +101,31 @@ two computers with the same counter before they synced is a conflict: one versio
 computer, and the window lists it. To review what is published, the window gives the Nostr address (`naddr`) of
 each database, with a link to a web viewer; the log also has the id (and `nevent`) of each event. Full details and test vectors: [specification-password-derivation.md](specification-password-derivation.md).
 
+## Passkeys (Seedkeeper Pro, Linux)
+
+A Seedkeeper Pro card also has a FIDO2 applet ([FIDO2Applet](https://github.com/BryanJacobs/FIDO2Applet)).
+Windows and macOS use its passkeys directly. Chrome on Linux only uses USB security keys, so while the agent runs and
+a card with the FIDO2 applet is inserted, the agent shows the card to browsers as a virtual USB FIDO device
+(`passkeys.py`, ported from [fido2-hid-bridge](https://github.com/BryanJacobs/fido2-hid-bridge)). One-time setup, as
+root, to let the logged-in user create it through `/dev/uhid`:
+
+```bash
+.venv/bin/python -m seedkeeper_agent passkeys-setup            # explains, and shows the udev rule
+sudo .venv/bin/python -m seedkeeper_agent passkeys-setup --write
+```
+
+- The card has no button: each passkey creation and sign-in opens a confirmation in the agent (Allow/Deny), which
+  stands for touching the key. The browser asks for the FIDO2 PIN, if one is set, in its own window: it is the
+  applet's PIN, not the Seedkeeper PIN.
+- The card has no logical channels, and selecting the FIDO2 applet logs the Seedkeeper applet out. While the bridge
+  runs, the agent therefore keeps the Seedkeeper PIN in memory (in pysatochip's cache) after unlocking, and logs back
+  in after each passkey use, so the extension stays unlocked. The PIN is dropped when the card is removed, when the
+  agent locks (tray, idle timeout, browsers closed) and when it stops; it is never written to disk. Without the bridge
+  (other platforms, `passkeys` false, or no access to `/dev/uhid`) the PIN is not kept.
+- Password fills wait while a passkey request is in progress (at most a few seconds after it, or until its
+  confirmation is answered).
+- The applet's getInfo is read once per insertion, so the browser's probes do not switch applets.
+
 ## Files
 
 | Platform | Config (`config.json`, `agent.log`) | Socket |
@@ -127,6 +152,7 @@ Settings (edit `config.json`, restart the agent):
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
 | `nostr_sync` | false | also sync the derived passwords file automatically, at unlock and after each change (needs `.[sync]`) |
 | `nostr_relays` | 5 public relays | relays used to sync the derived passwords file |
+| `passkeys` | true | Linux: passkeys of a Seedkeeper Pro through a virtual FIDO device (see above) |
 
 ## Site matching
 
@@ -145,7 +171,8 @@ login and url and still matches the page.
 
 Covers the secret and label format, matching rules, session (lock states, idle/browser-closed lock, approvals,
 rate limit, update = import + delete, tampered or relabelled entries, deprecated formats ignored), the protocol end to end with a simulated
-extension, and the socket server with the real shim process.
+extension, the socket server with the real shim process, and the passkey bridge (CTAPHID framing, uhid events over
+a socket pair, a simulated FIDO2 applet, applet switching and PIN replay in `PysatochipCard`).
 
 The browser end-to-end test (real Chromium + extension + shim + agent with `--mock-card --auto-approve-for-tests`)
 lives in seedkeeper-browser: `SEEDKEEPER_AGENT_DIR=../seedkeeper-agent npx playwright test

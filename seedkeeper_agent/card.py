@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -123,6 +124,29 @@ class CardBackend:
         """HMAC-SHA512 computed by the card over master password `sid`, with `salt` as the
         HMAC key (64 bytes). The card signs the result; the backend checks the signature."""
         raise NotImplementedError
+
+    # FIDO2 applet (Seedkeeper Pro), used by the passkey bridge on Linux (passkeys.py).
+    # The card has no logical channels: selecting the FIDO applet deselects the Seedkeeper
+    # applet, which logs its PIN out.
+
+    supports_fido = False
+
+    def fido_select(self) -> bytes:
+        """Select the FIDO applet; its SELECT response. Raises CardError if there is none."""
+        raise CardError("no FIDO applet")
+
+    def fido_transmit(self, apdu: bytes) -> Tuple[bytes, int]:
+        """Send one APDU to the FIDO applet, selecting it first if needed; (data, status word)."""
+        raise CardError("no FIDO applet")
+
+    def fido_hold(self, seconds: Optional[float]) -> None:
+        """Keep the FIDO applet selected for `seconds` from now (None: until the next call),
+        so a passkey ceremony (PIN token, then the operation) is not interrupted. Seedkeeper
+        commands wait for the end of the hold."""
+
+    def fido_release(self, force: bool = False) -> None:
+        """If the hold has ended (or `force`), select the Seedkeeper applet again and log back in
+        with the PIN kept for that purpose (keep_pin)."""
 
     def close(self) -> None:
         pass
@@ -334,12 +358,24 @@ class PysatochipCard(CardBackend):
     """Seedkeeper through pysatochip. pysatochip watches PC/SC for card insertion
     and removal, selects the Seedkeeper applet and opens the secure channel lazily."""
 
+    FIDO_AID = bytes.fromhex("A0000006472F0001")
+    MAX_HOLD_WAIT = 120.0  # a Seedkeeper command waits at most this long for a passkey ceremony
+
     def __init__(self):
         self._lock = threading.RLock()
+        self._hold_ended = threading.Condition(self._lock)
         self._cc = None
         self._ready = False  # Seedkeeper applet selected after the last insertion
         self._card_id: Optional[str] = None
+        # Keep the PIN in pysatochip's cache after a successful check, to log back in after the
+        # FIDO applet was used. Set by the passkey bridge only; pysatochip drops the cache when
+        # the card is removed, and logout() (agent locked or stopped) drops it too.
+        self.keep_pin = False
+        self._fido_selected = False  # the FIDO applet is selected instead of the Seedkeeper one
+        self._fido_hold_until = 0.0
         self._connect()
+
+    supports_fido = True
 
     def _connect(self) -> bool:
         """Create the connector; retried on each presence check while PC/SC is unavailable."""
@@ -363,6 +399,8 @@ class PysatochipCard(CardBackend):
                 return False
             if not (self._cc.card_present and self._cc.cardservice is not None):
                 self._ready = False
+                self._fido_selected = False
+                self._fido_hold_until = 0.0
                 return False
             return self._ready
 
@@ -371,6 +409,7 @@ class PysatochipCard(CardBackend):
             if not self.is_present():
                 return None
             try:
+                self._seedkeeper_selected()
                 _, _, _, status = self._cc.card_get_status()
                 return status.get("PIN0_remaining_tries")
             except Exception as exc:  # status is informative only
@@ -382,7 +421,9 @@ class PysatochipCard(CardBackend):
         with self._lock:
             if not self.is_present():
                 raise CardNotPresent("no card")
+            verified = False
             try:
+                self._seedkeeper_selected()
                 try:
                     self._cc.card_verify_PIN_simple(pin)
                 except Exception as exc:
@@ -390,6 +431,7 @@ class PysatochipCard(CardBackend):
                         raise
                     self._recover_after_reset()  # raises CardNotPresent if that fails
                     self._cc.card_verify_PIN_simple(pin)
+                verified = True
             except m.WrongPinError as exc:
                 raise WrongPin(getattr(exc, "pin_left", -1)) from exc
             except m.PinBlockedError as exc:
@@ -403,14 +445,18 @@ class PysatochipCard(CardBackend):
             except Exception as exc:  # PC/SC failure, unexpected status word...
                 raise CardError(f"Cannot verify the PIN: {exc}") from exc
             finally:
-                # pysatochip caches the PIN to replay it; the agent re-prompts instead.
-                self._cc.set_pin(0, None)
+                # pysatochip caches the PIN to replay it; the agent re-prompts instead, unless
+                # the passkey bridge needs it to log back in after using the FIDO applet.
+                if not (verified and self.keep_pin):
+                    self._cc.set_pin(0, None)
             self._card_id = None
 
     def logout(self) -> None:
         with self._lock:
             self._card_id = None
-            if self.is_present():
+            # With the FIDO applet selected, the Seedkeeper applet is already logged out (and
+            # the logout command would go to the FIDO applet): only forget the PIN.
+            if self.is_present() and not self._fido_selected:
                 try:
                     self._cc.card_logout_all()
                 except Exception as exc:
@@ -424,6 +470,7 @@ class PysatochipCard(CardBackend):
         if not self.is_present():
             raise CardNotPresent("no card")
         try:
+            self._seedkeeper_selected()
             return fn(*args)
         except CardError:
             raise
@@ -451,6 +498,94 @@ class PysatochipCard(CardBackend):
             if isinstance(exc, SmartcardException):  # e.g. card removed during the command
                 raise CardNotPresent(str(exc)) from exc
             raise
+
+    # ------------------------------------------------------------- FIDO applet
+
+    def _raw(self, apdu: bytes) -> Tuple[bytes, int]:
+        """Plain APDU on the basic channel, outside pysatochip (no secure channel)."""
+        try:
+            response, sw1, sw2 = self._cc.cardservice.connection.transmit(list(apdu))
+        except Exception as exc:
+            self._fido_selected = False
+            if _is_card_reset(exc):
+                # another program reset the card: the Seedkeeper session is lost for good
+                self._cc.set_pin(0, None)
+                self._recover_after_reset()
+                raise CardReset("card was reset by another program") from exc
+            from smartcard.Exceptions import SmartcardException
+            if isinstance(exc, SmartcardException):
+                raise CardNotPresent(str(exc)) from exc
+            raise CardError(str(exc)) from exc
+        return bytes(response), (sw1 << 8) | sw2
+
+    def fido_select(self) -> bytes:
+        with self._lock:
+            if not self.is_present():
+                raise CardNotPresent("no card")
+            # A SELECT of an AID the card does not have leaves the current applet selected
+            data, sw = self._raw(b"\x00\xa4\x04\x00" + bytes([len(self.FIDO_AID)]) + self.FIDO_AID + b"\x00")
+            if sw != 0x9000:
+                raise CardError(f"no FIDO applet on this card (status {sw:#06x})")
+            self._fido_selected = True
+            return data
+
+    def fido_transmit(self, apdu: bytes) -> Tuple[bytes, int]:
+        with self._lock:
+            if not self.is_present():
+                raise CardNotPresent("no card")
+            if not self._fido_selected:
+                self.fido_select()
+            return self._raw(apdu)
+
+    def fido_hold(self, seconds: Optional[float]) -> None:
+        with self._lock:
+            self._fido_hold_until = float("inf") if seconds is None else time.monotonic() + seconds
+            self._hold_ended.notify_all()
+
+    def fido_release(self, force: bool = False) -> None:
+        with self._lock:
+            if not self._fido_selected or not self.is_present():
+                return
+            if not force and time.monotonic() < self._fido_hold_until:
+                return
+            self._restore_seedkeeper()
+
+    def _seedkeeper_selected(self) -> None:
+        """Before each Seedkeeper command (lock held): wait for the end of a passkey ceremony,
+        then select the Seedkeeper applet again if the FIDO applet was used."""
+        if not self._fido_selected:
+            return
+        deadline = time.monotonic() + self.MAX_HOLD_WAIT
+        while self._fido_selected:
+            remaining = min(self._fido_hold_until, deadline) - time.monotonic()
+            if remaining <= 0:
+                break
+            self._hold_ended.wait(remaining)
+        if self._fido_selected and self.is_present():
+            self._restore_seedkeeper()
+
+    def _restore_seedkeeper(self) -> None:
+        """Select the Seedkeeper applet (pysatochip drops its secure channel, and opens a new
+        one on the next command) and log in again with the kept PIN, if any."""
+        self._fido_selected = False
+        self._fido_hold_until = 0.0
+        self._hold_ended.notify_all()
+        try:
+            self._cc.card_select()
+        except Exception as exc:
+            self._cc.set_pin(0, None)
+            if _is_card_reset(exc):
+                self._recover_after_reset()
+                raise CardReset("card was reset by another program") from exc
+            raise CardError(f"cannot select the Seedkeeper applet again: {exc}") from exc
+        if self._cc.pin is None:
+            return  # locked: the next command reports it
+        try:
+            self._cc.card_verify_PIN_simple()  # the kept PIN
+        except Exception as exc:
+            # e.g. the PIN was changed with another program: the next command asks for it
+            logger.warning("cannot log in again after using the FIDO applet: %r", exc)
+            self._cc.set_pin(0, None)
 
     def _recover_after_reset(self) -> None:
         """Reconnect after another program reset the card, without resetting it again (that

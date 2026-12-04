@@ -603,9 +603,16 @@ class QtUserInterface(UserInterface):
             return None
         return self._call(show)
 
-    def confirm(self, title, text, remember_option=False, warning=False):
+    def confirm(self, title, text, remember_option=False, warning=False, cancel=None):
         def show():
+            if cancel is not None and cancel.is_set():
+                return False, False
             dialog = ConfirmDialog(title, text, remember_option, warning)
+            if cancel is not None:
+                # e.g. the browser gave up waiting for a passkey confirmation
+                timer = QTimer(dialog)
+                timer.timeout.connect(lambda: cancel.is_set() and dialog.reject())
+                timer.start(200)
             dialog.raise_()
             dialog.activateWindow()
             accepted = dialog.exec() == QDialog.Accepted

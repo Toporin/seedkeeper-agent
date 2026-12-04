@@ -33,6 +33,9 @@ DEFAULT_SETTINGS = {
     # the tray menu "Sync login databases..." works either way
     "nostr_sync": False,
     "nostr_relays": list(DEFAULT_RELAYS),
+    # Linux: let browsers use the passkeys of a Seedkeeper Pro (FIDO2 applet) through a virtual
+    # FIDO device (passkeys.py); needs access to /dev/uhid ('seedkeeper-agent passkeys-setup')
+    "passkeys": True,
 }
 
 

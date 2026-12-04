@@ -117,8 +117,9 @@ class UserInterface:
         raise NotImplementedError
 
     def confirm(self, title: str, text: str, remember_option: bool = False,
-                warning: bool = False) -> Tuple[bool, bool]:
-        """Return (accepted, remember)."""
+                warning: bool = False, cancel: Optional[threading.Event] = None) -> Tuple[bool, bool]:
+        """Return (accepted, remember). If `cancel` is set, the prompt closes soon after and
+        returns (False, False)."""
         raise NotImplementedError
 
     def ask_text(self, title: str, text: str, default: str = "") -> Optional[str]:
@@ -240,11 +241,11 @@ class TerminalUserInterface(UserInterface):
                                   hidden=True, cancel=cancel)
             return pin or None
 
-    def confirm(self, title, text, remember_option=False, warning=False):
+    def confirm(self, title, text, remember_option=False, warning=False, cancel=None):
         with self._lock:
             prefix = "WARNING - " if warning else ""
-            answer = self._input(f"[Seedkeeper] {prefix}{title}\n{text}\nAllow? "
-                                 f"[y/N{'/a(lways)' if remember_option else ''}] ")
+            answer = self._read_line(f"[Seedkeeper] {prefix}{title}\n{text}\nAllow? "
+                                     f"[y/N{'/a(lways)' if remember_option else ''}] ", cancel=cancel)
             if answer is None:
                 logger.warning("Confirmation '%s' denied: no terminal", title)
                 return False, False
@@ -341,7 +342,7 @@ class ScriptedUserInterface(UserInterface):
         self.pin_requests.append((requester, tries_left, error))
         return self.pin
 
-    def confirm(self, title, text, remember_option=False, warning=False):
+    def confirm(self, title, text, remember_option=False, warning=False, cancel=None):
         self.confirmations.append((title, text, warning))
         return self.accept, (self.accept and self.remember and remember_option)
 

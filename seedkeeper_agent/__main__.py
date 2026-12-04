@@ -32,6 +32,11 @@ def make_card(args):
     return PysatochipCard()
 
 
+def start_passkeys(card, ui, config):
+    from .passkeys import start_bridge
+    return start_bridge(card, ui, config.settings["passkeys"])
+
+
 def cmd_run(args) -> int:
     if args.auto_approve_for_tests and args.mock_card is None:
         print("--auto-approve-for-tests requires --mock-card", file=sys.stderr)
@@ -59,8 +64,19 @@ def cmd_run(args) -> int:
             ui = TerminalUserInterface()
         session = Session(card, config, ui)
         server = AgentServer(session, socket_address())
+        bridge = None
+
+        async def serve():
+            nonlocal bridge
+            await server.start()  # first, so that a second agent stops before using the card
+            bridge = start_passkeys(card, ui, config)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await server.stop()
+
         try:
-            asyncio.run(server.serve_forever())
+            asyncio.run(serve())
         except AlreadyRunning as exc:
             print(exc, file=sys.stderr)
             return 2
@@ -68,6 +84,8 @@ def cmd_run(args) -> int:
             pass
         finally:
             session.lock("agent stopped")
+            if bridge is not None:
+                bridge.stop()
             if isinstance(ui, TerminalUserInterface):
                 ui.restore_terminal()
         return 0
@@ -102,6 +120,7 @@ def cmd_run(args) -> int:
     if failure:
         print(failure[0], file=sys.stderr)
         return 2
+    bridge = start_passkeys(card, ui, config)
 
     def background(fn):
         threading.Thread(target=fn, daemon=True).start()
@@ -117,6 +136,8 @@ def cmd_run(args) -> int:
         return app.exec()
     finally:
         session.lock("agent stopped")
+        if bridge is not None:
+            bridge.stop()
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5)
 
@@ -142,6 +163,11 @@ def cmd_uninstall(args) -> int:
     for path in uninstall():
         print(f"Removed {path}")
     return 0
+
+
+def cmd_passkeys_setup(args) -> int:
+    from .passkeys import setup_udev_rule
+    return setup_udev_rule(write=args.write)
 
 
 def cmd_shim(args) -> int:
@@ -175,6 +201,11 @@ def main(argv=None) -> int:
 
     uninst = sub.add_parser("uninstall", help="remove native messaging manifests and autostart entry")
     uninst.set_defaults(func=cmd_uninstall)
+
+    setup = sub.add_parser("passkeys-setup",
+                           help="Linux: let the agent create the virtual FIDO device used for passkeys")
+    setup.add_argument("--write", action="store_true", help="write the udev rule (as root)")
+    setup.set_defaults(func=cmd_passkeys_setup)
 
     shim = sub.add_parser("shim", help="native messaging host (launched by the browser)")
     shim.add_argument("rest", nargs=argparse.REMAINDER)
