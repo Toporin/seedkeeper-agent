@@ -329,6 +329,41 @@ class GeneratorDialog(QDialog):
                                ptype=self.options.ptype(), length=self.options.length_value())
 
 
+class StoredAccountsDialog(QDialog):
+    """Logins stored on the card as Password secrets (no password shown)."""
+
+    COLUMNS = ("Domain", "Login", "Fingerprint")
+
+    def __init__(self, accounts):
+        super().__init__()
+        self.setWindowTitle("Seedkeeper - Stored password accounts")
+        self.resize(640, 420)
+        layout = QVBoxLayout(self)
+        self.table = None
+        count = len(accounts)
+        layout.addWidget(QLabel(f"<b>Stored on the card</b>: {count} account{'s' if count != 1 else ''}"))
+        if not accounts:
+            layout.addWidget(QLabel("No password is stored on the card yet."))
+        else:
+            table = QTableWidget(count, len(self.COLUMNS))
+            table.setHorizontalHeaderLabels(self.COLUMNS)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.verticalHeader().setVisible(False)
+            for row, a in enumerate(accounts):
+                for col, value in enumerate((a.domain, a.login, a.fingerprint)):
+                    table.setItem(row, col, QTableWidgetItem(value))
+            table.setSortingEnabled(True)
+            table.sortItems(0, Qt.AscendingOrder)  # enabling sorting alone sorts by domain descending
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.horizontalHeader().setStretchLastSection(True)
+            layout.addWidget(table)
+            self.table = table
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class DerivedAccountsDialog(QDialog):
     """Derived passwords saved for each master password on the card (no password shown)."""
 
@@ -498,6 +533,7 @@ class QtUserInterface(UserInterface):
         self.tray = None
         self.on_lock: Optional[Callable[[], None]] = None
         self.on_unlock: Optional[Callable[[], None]] = None
+        self.on_list_stored: Optional[Callable[[], None]] = None
         self.on_list_derived: Optional[Callable[[], None]] = None
         self.on_sync: Optional[Callable[[], None]] = None
         self.on_quit: Optional[Callable[[], None]] = None
@@ -514,6 +550,7 @@ class QtUserInterface(UserInterface):
         menu.addAction(self._status_action)
         menu.addSeparator()
         for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock"),
+                           ("List stored password accounts", "on_list_stored"),
                            ("List derived password accounts", "on_list_derived"),
                            ("Sync login databases...", "on_sync")):
             action = QAction(text, menu)
@@ -598,6 +635,14 @@ class QtUserInterface(UserInterface):
             dialog.activateWindow()
             return dialog.choice() if dialog.exec() == QDialog.Accepted else None
         return self._call(show)
+
+    def show_stored_accounts(self, accounts):
+        def show():
+            dialog = StoredAccountsDialog(accounts)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
 
     def show_derived_accounts(self, groups):
         def show():

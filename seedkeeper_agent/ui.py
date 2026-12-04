@@ -31,6 +31,14 @@ class GeneratorRequest:
 
 
 @dataclass
+class StoredAccount:
+    """A Password secret (type 0x90, subtype 0x01) stored on the card (list in the tray menu)."""
+    domain: str  # the url field of its label: one or more sites, separated by spaces
+    login: str
+    fingerprint: str  # secret fingerprint, 8 hex characters
+
+
+@dataclass
 class DerivedAccounts:
     """Derived passwords saved for one master password on the card (list in the tray menu)."""
     fingerprint: str
@@ -124,6 +132,12 @@ class UserInterface:
     def ask_generator(self, request: GeneratorRequest) -> Optional[GeneratorChoice]:
         """Random or derived password, and the derivation parameters. None if cancelled."""
         return GeneratorChoice(derived=False)
+
+    def show_stored_accounts(self, accounts: List[StoredAccount]) -> None:
+        """Show the logins stored on the card (no password)."""
+        logger.info("%d password accounts stored on the card", len(accounts))
+        for a in accounts:
+            logger.info("  %s  %s  %s", a.domain, a.login or "(no login)", a.fingerprint)
 
     def show_derived_accounts(self, groups: List[DerivedAccounts]) -> None:
         """Show the derived password accounts (no password)."""
@@ -314,6 +328,7 @@ class ScriptedUserInterface(UserInterface):
         self.generator: Optional[Callable[[GeneratorRequest], Optional[GeneratorChoice]]] = None
         self.generator_requests: List[GeneratorRequest] = []
         self.shown_accounts: List[List[DerivedAccounts]] = []
+        self.shown_stored: List[List[StoredAccount]] = []
         self.sync_reports: List[SyncReport] = []
         self.sync_progress: List[str] = []
         self.choices = []
@@ -342,6 +357,9 @@ class ScriptedUserInterface(UserInterface):
         if self.generator is None:
             return GeneratorChoice(derived=False)
         return self.generator(request)
+
+    def show_stored_accounts(self, accounts):
+        self.shown_stored.append(accounts)
 
     def show_derived_accounts(self, groups):
         self.shown_accounts.append(groups)

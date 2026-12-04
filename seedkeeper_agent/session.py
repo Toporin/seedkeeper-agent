@@ -30,7 +30,7 @@ from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, 
 from .derived_store import Conflict, DerivedEntry, StoreError
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
-from .ui import DerivedAccounts, GeneratorRequest, SyncReport, UserInterface
+from .ui import DerivedAccounts, GeneratorRequest, StoredAccount, SyncReport, UserInterface
 
 logger = logging.getLogger(__name__)
 audit = logging.getLogger("seedkeeper_agent.audit")
@@ -512,6 +512,32 @@ class Session:
         audit.info("derived password generated for %s (master %s, counter %d), requested by %s", domain,
                    master.fingerprint, entry.counter, requester)
         return password
+
+    def list_stored_accounts(self) -> List[StoredAccount]:
+        """Password secrets with subtype 0x01 on the card, from a fresh list of the secret headers
+        (so entries added by another program are listed too); no password is exported. Raises
+        AgentError if the card is locked."""
+        self.card_id()
+        try:
+            with self._card_lock:
+                headers = self.card.list_headers()
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+        accounts = [StoredAccount(h.meta.url, h.meta.login, h.fingerprint)
+                    for h in headers if h.type == SECRET_TYPE_PASSWORD and h.meta is not None]
+        self.touch()
+        return sorted(accounts, key=lambda a: (a.domain, a.login, a.fingerprint))
+
+    def show_stored_accounts(self) -> None:
+        """Tray menu: show the logins stored on the card, or why they cannot be listed."""
+        try:
+            accounts = self.list_stored_accounts()
+        except AgentError as exc:
+            message = "Unlock the card first." if exc.code == ErrorCode.DATABASE_NOT_OPENED else exc.message
+            self.ui.notify("Stored password accounts", message)
+            return
+        audit.info("stored password accounts listed from the tray (%d)", len(accounts))
+        self.ui.show_stored_accounts(accounts)
 
     def list_derived_accounts(self) -> List[DerivedAccounts]:
         """Derived passwords saved for each master password on the card that has some (from the

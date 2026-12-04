@@ -268,3 +268,25 @@ def test_pin_typed_for_a_removed_card_is_not_used(card, config, clock):
     ui.answer.set()
     time.sleep(0.1)
     assert not session.unlocked and card.pin_tries_left() == card.MAX_TRIES
+
+
+def test_list_stored_accounts(unlocked, card, ui):
+    from seedkeeper_agent.ui import StoredAccount
+    unlocked.save_login("https://github.com/login", "alice", "s3cret!", None, "t")
+    # added by another program after unlock, and secrets that are not listed
+    card.import_secret(0x90, SUBTYPE_LABEL_WITH_META, encode_label(LabelMeta("Mail", "bob", "mail.example.com")),
+                       encode_password("pw"))
+    card.import_secret(0x90, 0x00, b"old format", b"\x02pw")
+    card.generate_master_password("master", b"", 64, 0x01)
+    exports = card.export_count
+    unlocked.show_stored_accounts()
+    [accounts] = ui.shown_stored
+    fingerprints = {h.meta.login: h.fingerprint for h in card.list_headers() if h.meta}
+    assert accounts == [StoredAccount("github.com", "alice", fingerprints["alice"]),
+                        StoredAccount("mail.example.com", "bob", fingerprints["bob"])]
+    assert card.export_count == exports  # headers only
+
+    unlocked.lock("test")
+    unlocked.show_stored_accounts()
+    assert ui.notifications[-1] == ("Stored password accounts", "Unlock the card first.")
+    assert len(ui.shown_stored) == 1

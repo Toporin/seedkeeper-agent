@@ -91,7 +91,9 @@ When the extension's password generator is used on a site, the agent asks for a 
 random one: type, character sets and length, a password you can show, regenerate or edit, and its strength); when
 that derived password is then saved, it asks whether to keep it as a derived password or store it on the card. The
 master password `Seedkeeper-agent-master-password` is created on the card the first time. Derived entries are listed
-and filled like the others. The tray menu's **List derived password accounts** shows, for each master password on the
+and filled like the others. The tray menu's **List stored password accounts** shows the logins stored on the card
+(domain, login and secret fingerprint, read from the secret headers: no password is exported), and **List derived
+password accounts** shows, for each master password on the
 unlocked card, the saved domains and logins with their length, counter and character sets (never the passwords).
 **Sync login databases...** explains what is sent, then, if you click Sync, fetches the copy on the Nostr relays,
 merges it with the local file and publishes the result; the card must be inserted and unlocked. A login changed on

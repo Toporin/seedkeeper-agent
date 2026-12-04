@@ -158,3 +158,18 @@ print(json.dumps(out))
     assert result["choice"] == [False, "my own edit"]
     assert result["ok_empty"] is False and "Enter a password" in result["error"]
     assert result["derived_choice"] == [True, "alice", 15, 16]
+
+
+def test_stored_accounts_dialog():
+    result = run_qt("""
+from seedkeeper_agent.qt_ui import StoredAccountsDialog
+from seedkeeper_agent.ui import StoredAccount
+dialog = StoredAccountsDialog([StoredAccount("mail.example.com", "bob", "0a1b2c3d"),
+                               StoredAccount("github.com", "alice", "94e6b209")])
+empty = StoredAccountsDialog([])
+print(json.dumps({"rows": rows(dialog.table), "labels": labels(dialog), "empty": labels(empty),
+                  "empty_table": empty.table is None}))
+""")
+    assert result["rows"] == [["github.com", "alice", "94e6b209"], ["mail.example.com", "bob", "0a1b2c3d"]]
+    assert "2 accounts" in result["labels"]
+    assert "No password is stored" in result["empty"] and result["empty_table"] is True
