@@ -528,6 +528,14 @@ class Session:
         self.touch()
         return sorted(accounts, key=lambda a: (a.domain, a.login, a.fingerprint))
 
+    def applet_version(self):
+        """Version of the inserted card's Seedkeeper applet (About window), or None."""
+        try:
+            with self._card_lock:
+                return self.card.applet_version()
+        except CardError:
+            return None
+
     def show_stored_accounts(self) -> None:
         """Tray menu: show the logins stored on the card, or why they cannot be listed."""
         try:

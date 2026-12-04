@@ -505,13 +505,22 @@ class SyncDialog(QDialog):
             super().reject()
 
 
+def describe_applet_version(version) -> str:
+    """(protocol major, protocol minor, applet major, applet minor) -> e.g. '0.2-0.1'."""
+    protocol_major_version, protocol_minor_version, applet_major_version, applet_minor_version = version
+    return f"{protocol_major_version}.{protocol_minor_version}-{applet_major_version}.{applet_minor_version}"
+
+
 class AboutDialog(QDialog):
-    def __init__(self):
+    def __init__(self, applet_version=None):
+        """applet_version: of the inserted Seedkeeper card (CardBackend.applet_version()), or None."""
         super().__init__()
         self.setWindowTitle("Seedkeeper - About")
         layout = QVBoxLayout(self)
+        card = (f"<b>Seedkeeper card applet</b><br>Version {describe_applet_version(applet_version)}<br><br>"
+                if applet_version else "")
         self.text = QLabel(
-            f"<b>Seedkeeper Agent</b><br>Version {_escape(__version__)}<br><br>"
+            f"<b>Seedkeeper Agent</b><br>Version {_escape(__version__)}<br><br>{card}"
             f'Help: <a href="{HELP_URL}">{HELP_URL}</a><br>'
             f'Source code: <a href="{REPOSITORY_URL}">{REPOSITORY_URL}</a><br><br>'
             f"License: {LICENSE}")
@@ -538,6 +547,7 @@ class QtUserInterface(UserInterface):
         self.on_list_stored: Optional[Callable[[], None]] = None
         self.on_list_derived: Optional[Callable[[], None]] = None
         self.on_sync: Optional[Callable[[], None]] = None
+        self.on_about: Optional[Callable[[], None]] = None  # reads the card, then calls show_about()
         self.on_quit: Optional[Callable[[], None]] = None
 
     def setup_tray(self):
@@ -560,7 +570,7 @@ class QtUserInterface(UserInterface):
             menu.addAction(action)
         menu.addSeparator()
         about_action = QAction("About", menu)
-        about_action.triggered.connect(self.show_about)
+        about_action.triggered.connect(lambda: self.on_about() if self.on_about else self.show_about())
         menu.addAction(about_action)
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(lambda: self._callback("on_quit"))
@@ -569,12 +579,14 @@ class QtUserInterface(UserInterface):
         self.tray.setContextMenu(menu)
         self.tray.show()
 
-    def show_about(self):
-        """Tray menu "About" (on the GUI thread)."""
-        dialog = AboutDialog()
-        dialog.raise_()
-        dialog.activateWindow()
-        dialog.exec()
+    def show_about(self, applet_version=None):
+        """Tray menu "About", with the version of the inserted card's applet if known."""
+        def show():
+            dialog = AboutDialog(applet_version)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
 
     def _callback(self, attr):
         fn = getattr(self, attr)

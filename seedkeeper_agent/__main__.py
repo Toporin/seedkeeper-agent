@@ -130,6 +130,8 @@ def cmd_run(args) -> int:
     ui.on_list_stored = lambda: background(session.show_stored_accounts)
     ui.on_list_derived = lambda: background(session.show_derived_accounts)
     ui.on_sync = lambda: background(session.show_sync)
+    # the card is read off the GUI thread: it may wait for a passkey request to end
+    ui.on_about = lambda: background(lambda: ui.show_about(session.applet_version()))
     ui.on_quit = app.quit
     ui.setup_tray()
     try:

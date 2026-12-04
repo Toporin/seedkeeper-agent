@@ -103,7 +103,8 @@ def test_about_dialog():
     result = run_qt("""
 from seedkeeper_agent.qt_ui import AboutDialog
 dialog = AboutDialog()
-print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalLinks()}))
+card = AboutDialog((0, 2, 0, 1))
+print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalLinks(), "card": card.text.text()}))
 """)
     from seedkeeper_agent import __version__
     text = result["text"]
@@ -111,6 +112,8 @@ print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalL
     assert 'href="https://seedkeeper.io/seedkeeper-agent"' in text
     assert 'href="https://github.com/Toporin/Seedkeeper-agent"' in text
     assert result["links"] is True
+    assert "applet" not in text  # no card
+    assert "<b>Seedkeeper card applet</b><br>Version 0.2-0.1<br>" in result["card"]
 
 
 def test_generator_random_password():

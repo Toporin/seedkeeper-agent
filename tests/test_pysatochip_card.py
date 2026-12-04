@@ -188,3 +188,33 @@ def test_failed_reconnect_after_reset_means_no_card(monkeypatch):
     with pytest.raises(CardNotPresent):
         card.list_headers()
     assert not card.is_present()  # until pysatochip sees the card selected again
+
+
+def test_applet_version_is_read_once_per_insertion(monkeypatch):
+    card, cc = make(monkeypatch)
+    calls = []
+
+    def status():
+        calls.append(1)
+        return [], 0x90, 0x00, {"protocol_major_version": 0, "protocol_minor_version": 2,
+                                "applet_major_version": 0, "applet_minor_version": 1}
+    cc.card_get_status = status
+    assert card.applet_version() is None  # no card
+    cc.insert()
+    assert card.applet_version() == (0, 2, 0, 1)
+    assert card.applet_version() == (0, 2, 0, 1) and len(calls) == 1
+    cc.remove()
+    assert card.applet_version() is None
+    cc.insert()
+    card.applet_version()
+    assert len(calls) == 2
+    # at insertion, the PIN window reads the tries left: the version comes with it
+    cc.remove()
+    card.is_present()
+    cc.insert()
+    cc.card_get_status = lambda: ([], 0x90, 0x00, {"PIN0_remaining_tries": 5, "protocol_major_version": 0,
+                                                    "protocol_minor_version": 2, "applet_major_version": 0,
+                                                    "applet_minor_version": 3})
+    assert card.pin_tries_left() == 5
+    cc.card_get_status = None  # not called again
+    assert card.applet_version() == (0, 2, 0, 3)

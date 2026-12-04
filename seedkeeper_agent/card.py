@@ -125,6 +125,12 @@ class CardBackend:
         HMAC key (64 bytes). The card signs the result; the backend checks the signature."""
         raise NotImplementedError
 
+    def applet_version(self) -> Optional[Tuple[int, int, int, int]]:
+        """(protocol major, protocol minor, applet major, applet minor) of the Seedkeeper applet
+        of the inserted card (pysatochip's card_get_status(), no PIN needed); None if there is
+        no card or it cannot be read."""
+        return None
+
     def memory_status(self) -> Dict[str, int]:
         """Secrets and memory of the card, as pysatochip's seedkeeper_get_status():
         'nb_secrets', 'total_memory' and 'free_memory' (bytes)."""
@@ -329,6 +335,9 @@ class MockCard(CardBackend):
         self.derive_count += 1
         return hmac.new(bytes(salt), data[1:1 + data[0]], hashlib.sha512).digest()
 
+    def applet_version(self) -> Optional[Tuple[int, int, int, int]]:
+        return (0, 2, 0, 1) if self._present else None
+
     def memory_status(self) -> Dict[str, int]:
         self._require_unlocked()
         used = sum(len(h.label) + len(d) + self.SECRET_OVERHEAD for h, d in self._secrets.values())
@@ -380,6 +389,7 @@ class PysatochipCard(CardBackend):
         self._cc = None
         self._ready = False  # Seedkeeper applet selected after the last insertion
         self._card_id: Optional[str] = None
+        self._applet_version: Optional[Tuple[int, int, int, int]] = None  # of the inserted card
         # Keep the PIN in pysatochip's cache after a successful check, to log back in after the
         # FIDO applet was used. Set by the passkey bridge only; pysatochip drops the cache when
         # the card is removed, and logout() (agent locked or stopped) drops it too.
@@ -412,6 +422,7 @@ class PysatochipCard(CardBackend):
                 return False
             if not (self._cc.card_present and self._cc.cardservice is not None):
                 self._ready = False
+                self._applet_version = None
                 self._fido_selected = False
                 self._fido_hold_until = 0.0
                 return False
@@ -424,6 +435,7 @@ class PysatochipCard(CardBackend):
             try:
                 self._seedkeeper_selected()
                 _, _, _, status = self._cc.card_get_status()
+                self._keep_applet_version(status)
                 return status.get("PIN0_remaining_tries")
             except Exception as exc:  # status is informative only
                 logger.debug("card_get_status failed: %r", exc)
@@ -656,6 +668,29 @@ class PysatochipCard(CardBackend):
         with self._lock:
             _, _, _, result = self._call(self._cc.seedkeeper_reset_secret, sid)
         return bool(result.get("is_reset"))
+
+    def applet_version(self) -> Optional[Tuple[int, int, int, int]]:
+        with self._lock:
+            if not self.is_present():
+                return None
+            if self._applet_version is None:  # e.g. PIN window not opened at insertion
+                try:
+                    self._seedkeeper_selected()
+                    _, _, _, status = self._cc.card_get_status()
+                    self._keep_applet_version(status)
+                except Exception as exc:  # informative only
+                    logger.debug("card_get_status failed: %r", exc)
+            return self._applet_version
+
+    def _keep_applet_version(self, status: dict) -> None:
+        """Remember the applet version from a card_get_status() made for another reason (the
+        PIN tries shown in the PIN window at insertion), so About does not read the card."""
+        try:
+            self._applet_version = tuple(status[k] for k in (
+                "protocol_major_version", "protocol_minor_version",
+                "applet_major_version", "applet_minor_version"))
+        except KeyError:
+            pass
 
     def memory_status(self) -> Dict[str, int]:
         with self._lock:
