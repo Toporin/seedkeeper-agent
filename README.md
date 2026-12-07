@@ -16,7 +16,10 @@ browser extension ──native messaging──▶ shim ──local socket──�
   the agent re-checks the site. A new `check-password` action tells the extension whether a submitted password is
   the one saved for that login on the page (compared with the card's secret fingerprints, or a derivation: nothing is
   exported), so it does not offer to save it again. `set-login` with the `uuid` of an entry with another login saves a
-  new entry rather than renaming that one. Passkeys, groups, TOTP and Auto-Type are not supported.
+  new entry rather than renaming that one. `get-credit-cards` lists the credit cards on the card from their labels,
+  `get-credit-card` returns one of them for a fill, and `set-credit-card` saves a card submitted in a page (see
+  Credit cards). Passkeys, groups, TOTP and Auto-Type are
+  not supported.
 
 ## Install for development (Linux, macOS)
 
@@ -75,6 +78,24 @@ Updating a password imports a new secret (keeping the descriptor) and deletes th
 
 Password secrets with the default subtype `0x00` (login and URL inside the secret), and the `sk:<host>|<login>`
 label convention of early test builds, are deprecated and ignored.
+
+### Credit cards
+
+Credit card secrets have type `0xC2`, subtype `0x00` (`credit_card.py`). Label and secret data are size-prefixed fields
+(`[size(1b) | bytes]`, each field may be empty, trailing empty fields may be left out):
+
+- header label (127 bytes at most): `descriptor | cc_name | cc_first_digits | cc_last_digits`;
+- secret data: `cc_number | cc_exp (MMYY) | cc_csc | cc_given_name | cc_additional_name | cc_family_name`.
+
+Text fields are UTF-8. Digit fields are packed BCD with an `F` filler nibble (`"123"` → `12 3F`). The cards are listed
+at unlock from their labels (e.g. "John Doe - 4111 **** **** 1111"); the secret is exported only when the user chooses
+a card in a page's card field. That fill is approved like a password fill (`approval_mode`, per card and site; a frame
+of another site, e.g. a payment provider's, is named and approved with its page), with a warning on every fill into a
+page that is not HTTPS. Exports count towards the burst limit. pysatochip needs no change for this type.
+
+When a form with a new card number is submitted, the extension offers to save it; `set-credit-card` then asks the
+user to confirm in the agent window and imports the card (label: cardholder name, shortened to fit, and the first and
+last 4 digits; empty descriptor).
 
 ## Derived passwords
 
@@ -188,5 +209,7 @@ tests/seedkeeper-agent.spec.ts --project=chromium` (Node 20+).
 - Lock on screen lock; checking the calling process on Windows/macOS; "card busy" hand-over to Satochip-Utils.
   When another program resets the card, the agent reconnects without resetting it again, locks and asks for the
   PIN; it does not release the reader when idle.
+- Editing or deleting credit cards, and updating a renewed card (same first and last digits): the extension does
+  not offer to save a card whose first and last digits are already on the Seedkeeper.
 - Packaging (PyInstaller, MSI, notarised PKG, .deb/.rpm/AppImage) and store extension IDs.
 - jCardSim-based tests against the real applet.

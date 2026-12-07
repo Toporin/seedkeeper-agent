@@ -10,6 +10,7 @@ MAX_MESSAGE_SIZE = 1024 * 1024
 # Seedkeeper applet constants (Seedkeeper-Applet Specifications.md, v0.2).
 SECRET_TYPE_PASSWORD = 0x90
 SECRET_TYPE_MASTER_PASSWORD = 0x91
+SECRET_TYPE_CREDIT_CARD = 0xC2  # credit_card.py
 EXPORT_ALLOWED = 0x01  # plaintext or encrypted export
 EXPORT_SECURE_ONLY = 0x02  # encrypted export only (the applet then refuses derivation)
 EXPORT_MASK = 0x03

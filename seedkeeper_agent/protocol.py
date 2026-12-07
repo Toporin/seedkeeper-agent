@@ -4,6 +4,9 @@ Changes from KeePassXC:
 - get-logins returns entries without passwords (uuid = secret ID).
 - get-credential (new) returns one password, after the agent re-checks the match.
 - check-password (new) tells whether a submitted password is the one saved for the login.
+- get-credit-cards (new) lists the credit cards from their labels (name, first and last digits);
+  get-credit-card (new) returns the number, expiry date and code of one of them; set-credit-card (new)
+  saves a card submitted in a page.
 - get-databasehash returns SHA-256 of the card's authentikey.
 - passkeys, groups, TOTP and Auto-Type are not supported.
 
@@ -26,6 +29,7 @@ from nacl.public import Box, PrivateKey, PublicKey
 
 from . import __version__
 from .constants import ERROR_MESSAGES, ErrorCode
+from .credit_card import CreditCardData
 from .derived_index import is_entry_id
 from .session import AgentError, Session
 
@@ -295,6 +299,46 @@ class ProtocolHandler:
         sid = self._sid(message) if message.get("uuid") else None
         self.session.save_login(url, login, password, sid, browser)
         return {"count": None, "entries": None, "error": "success", "hash": card_id}
+
+    def _do_get_credit_cards(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        cards = [{
+            "uuid": str(c.sid),
+            "title": c.label.title(),
+            "descriptor": c.label.descriptor,
+            "name": c.label.name,
+            "firstDigits": c.label.first_digits,
+            "lastDigits": c.label.last_digits,
+        } for c in self.session.list_credit_cards()]
+        return {"count": str(len(cards)), "cards": cards, "hash": card_id}
+
+    def _do_get_credit_card(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        sid = self._sid(message)
+        if not isinstance(sid, int):
+            raise AgentError(ErrorCode.NO_VALID_UUID_PROVIDED)
+        url = self._str(message, "url")
+        frame_url = self._str(message, "frameUrl", required=False)
+        label, data = self.session.get_credit_card(sid, url, frame_url, browser)
+        return {"uuid": str(sid), "name": label.name, "number": data.number, "exp": data.exp, "csc": data.csc,
+                "givenName": data.given_name, "additionalName": data.additional_name,
+                "familyName": data.family_name, "hash": card_id}
+
+    def _do_set_credit_card(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        url = self._str(message, "url")
+        values = {key: message.get(key) or "" for key in (
+            "name", "givenName", "additionalName", "familyName", "number", "exp", "csc")}
+        if not all(isinstance(v, str) for v in values.values()):
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, "Invalid credit card")
+        data = CreditCardData(number=values["number"], exp=values["exp"], csc=values["csc"],
+                              given_name=values["givenName"], additional_name=values["additionalName"],
+                              family_name=values["familyName"])
+        entry = self.session.save_credit_card(url, values["name"], data, browser)
+        return {"uuid": str(entry.sid), "title": entry.label.title(), "hash": card_id}
 
     def _do_lock_database(self, message, request, browser):
         self.session.lock(f"locked from {browser}")
