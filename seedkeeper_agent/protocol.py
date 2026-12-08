@@ -7,6 +7,8 @@ Changes from KeePassXC:
 - get-credit-cards (new) lists the credit cards from their labels (name, first and last digits);
   get-credit-card (new) returns the number, expiry date and code of one of them; set-credit-card (new)
   saves a card submitted in a page.
+- get-identities (new) lists the identities from their labels, with the attributes the label gives
+  (name, email...); get-identity (new) returns every autocomplete attribute of one of them.
 - get-databasehash returns SHA-256 of the card's authentikey.
 - passkeys, groups, TOTP and Auto-Type are not supported.
 
@@ -27,7 +29,7 @@ from typing import Optional
 from nacl.exceptions import CryptoError
 from nacl.public import Box, PrivateKey, PublicKey
 
-from . import __version__
+from . import __version__, identity
 from .constants import ERROR_MESSAGES, ErrorCode
 from .credit_card import CreditCardData
 from .derived_index import is_entry_id
@@ -339,6 +341,28 @@ class ProtocolHandler:
                               family_name=values["familyName"])
         entry = self.session.save_credit_card(url, values["name"], data, browser)
         return {"uuid": str(entry.sid), "title": entry.label.title(), "hash": card_id}
+
+    def _do_get_identities(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        identities = [{
+            "uuid": str(i.sid),
+            "title": identity.title(i.header),
+            "label": i.header.label,
+            "attributes": identity.header_attributes(i.header),
+        } for i in self.session.list_identities()]
+        return {"count": str(len(identities)), "identities": identities, "hash": card_id}
+
+    def _do_get_identity(self, message, request, browser):
+        self._hash_or_unlock(request, browser)
+        card_id = self._require_association(message)
+        sid = self._sid(message)
+        if not isinstance(sid, int):
+            raise AgentError(ErrorCode.NO_VALID_UUID_PROVIDED)
+        url = self._str(message, "url")
+        frame_url = self._str(message, "frameUrl", required=False)
+        found = self.session.get_identity(sid, url, frame_url, browser)
+        return {"uuid": str(sid), "attributes": identity.autocomplete(found), "hash": card_id}
 
     def _do_lock_database(self, message, request, browser):
         self.session.lock(f"locked from {browser}")

@@ -12,6 +12,7 @@ entries: their parameters come from the encrypted store of each master password 
 
 Credit cards (credit_card.py) are listed from their header label (cardholder name, first and
 last digits); the number, expiry date and code are exported only when a card is filled.
+Identities (identity.py) likewise: label, email and names in the header, the rest in the secret.
 """
 
 import collections
@@ -24,11 +25,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
-from . import derivation, derived_store, matching, nostr_sync
+from . import derivation, derived_store, identity, matching, nostr_sync
 from .card import (CardBackend, CardError, CardFull, CardLocked, CardNotPresent, CardReset, PinBlocked,
                    WrongPin, fingerprint_of)
 from .config import Config
-from .constants import EXPORT_ALLOWED, MAX_LABEL_BYTES, SECRET_TYPE_CREDIT_CARD, SECRET_TYPE_PASSWORD, ErrorCode
+from .constants import (EXPORT_ALLOWED, MAX_LABEL_BYTES, SECRET_TYPE_CREDIT_CARD, SECRET_TYPE_IDENTITY,
+                        SECRET_TYPE_PASSWORD, ErrorCode)
 from .credit_card import CREDIT_CARD_SUBTYPE, CreditCardData, CreditCardFormatError, CreditCardLabel
 from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, MasterPassword, entry_id
 from .derived_store import Conflict, DerivedEntry, StoreError
@@ -84,6 +86,14 @@ class IndexEntry:
 class CreditCardEntry:
     sid: int
     label: CreditCardLabel
+    raw_label: bytes
+    fingerprint: str
+
+
+@dataclass
+class IdentityEntry:
+    sid: int
+    header: identity.Identity  # label fields only
     raw_label: bytes
     fingerprint: str
 
@@ -165,6 +175,7 @@ class Session:
         self._card_id: Optional[str] = None
         self._index: Dict[int, IndexEntry] = {}
         self._cards: Dict[int, CreditCardEntry] = {}
+        self._identities: Dict[int, IdentityEntry] = {}
         self._last_activity = clock()
         self._export_times = collections.deque()
         self._last_export = -1e9
@@ -222,6 +233,7 @@ class Session:
                 logger.debug("logout failed: %s", exc)
             self._index.clear()
             self._cards.clear()
+            self._identities.clear()
             self.derived.clear()
             self._pending.clear()
             self._generation += 1
@@ -342,6 +354,7 @@ class Session:
             self._card_id = card_id
             self._index = {}
             self._cards = {}
+            self._identities = {}
             ignored = 0
             for header in headers:
                 if header.type == SECRET_TYPE_CREDIT_CARD and header.subtype == CREDIT_CARD_SUBTYPE:
@@ -352,6 +365,13 @@ class Session:
                         continue
                     self._cards[header.sid] = CreditCardEntry(header.sid, label, bytes(header.label),
                                                               header.fingerprint)
+                    continue
+                if header.type == SECRET_TYPE_IDENTITY and header.subtype == identity.IDENTITY_SUBTYPE:
+                    try:
+                        self._identities[header.sid] = IdentityEntry(header.sid, identity.decode_header(header.label),
+                                                                     bytes(header.label), header.fingerprint)
+                    except ValueError as exc:
+                        logger.info("identity %d ignored: %s", header.sid, exc)
                     continue
                 if header.type != SECRET_TYPE_PASSWORD:
                     continue
@@ -365,8 +385,8 @@ class Session:
             self.derived.set_masters(headers)
             derived_errors = self._open_derived_stores()
         self.touch()
-        audit.info("unlocked: %d site entries indexed, %d derived, %d credit cards", len(self._index),
-                   self.derived.count(), len(self._cards))
+        audit.info("unlocked: %d site entries indexed, %d derived, %d credit cards, %d identities", len(self._index),
+                   self.derived.count(), len(self._cards), len(self._identities))
         if ignored:
             logger.info("%d password entries ignored: deprecated format, or no website in their label", ignored)
         self._set_state(STATE_UNLOCKED, f"{len(self._index) + self.derived.count()} logins")
@@ -994,37 +1014,67 @@ class Session:
     def get_credit_card(self, sid: int, url: str, frame_url: Optional[str],
                         requester: str) -> Tuple[CreditCardLabel, CreditCardData]:
         """Exports one credit card, to be filled into the page `url` (the browser tab), or into a
-        frame of it at `frame_url`. Asked like a password fill (approval_mode), always with a
-        warning on a page that is not HTTPS."""
-        card_id = self.card_id()
+        frame of it at `frame_url` (see _export_for_fill)."""
         entry = self._cards.get(sid)
         if entry is None:
+            self.card_id()
             raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown credit card")
+        data = self._export_for_fill(entry, SECRET_TYPE_CREDIT_CARD, f"the credit card {entry.label.title()}",
+                                     "credit card", url, frame_url, requester)
+        try:
+            return entry.label, CreditCardData.decode(data)
+        except CreditCardFormatError as exc:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Unreadable credit card: {exc}") from exc
+
+    def list_identities(self) -> List[IdentityEntry]:
+        """Identities indexed at unlock, from their labels: nothing is exported."""
+        self.card_id()
+        self.touch()
+        return sorted(self._identities.values(), key=lambda i: identity.title(i.header).lower())
+
+    def get_identity(self, sid: int, url: str, frame_url: Optional[str], requester: str) -> identity.Identity:
+        """Exports one identity, for a form asking more than its label has (see _export_for_fill)."""
+        entry = self._identities.get(sid)
+        if entry is None:
+            self.card_id()
+            raise AgentError(ErrorCode.NO_LOGINS_FOUND, "Unknown identity")
+        data = self._export_for_fill(entry, SECRET_TYPE_IDENTITY, f"the identity '{identity.title(entry.header)}'",
+                                     "identity", url, frame_url, requester)
+        try:
+            return identity.decode(entry.raw_label, data)
+        except ValueError as exc:
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Unreadable identity: {exc}") from exc
+
+    def _export_for_fill(self, entry, secret_type: int, what: str, kind: str, url: str, frame_url: Optional[str],
+                         requester: str) -> bytes:
+        """Secret data of a credit card or identity `entry` (sid, raw_label, fingerprint), to be filled into the
+        page `url` (the browser tab), or into a frame of it at `frame_url`. Asked like a password fill
+        (approval_mode), always with a warning on a page that is not HTTPS; counted as an export."""
+        card_id = self.card_id()
         page = matching.parse_url(url)
         frame = matching.parse_url(frame_url) if frame_url else None
         if any(p is None or p.scheme not in ("http", "https") for p in ([page, frame] if frame_url else [page])):
-            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Credit cards are only filled into web pages")
+            raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, f"A {kind} is only filled into web pages")
         host, site = page.host, matching.display_host(page.host)
         if frame is not None and frame.host != page.host:
             # e.g. the payment provider's frame in a shop's page: both are named, and approved together
             host = f"{frame.host} in {page.host}"
             site = f"{matching.display_host(frame.host)}, in a frame of {site}"
-        what = f"the credit card {entry.label.title()}"
         if any(p.scheme != "https" for p in (page, frame) if p is not None):
             accepted, _ = self.ui.confirm(
-                "Fill a credit card on an unencrypted page?",
+                f"Fill a {kind} on an unencrypted page?",
                 f"{requester} requests {what} for {site}.\nThis page is not served over HTTPS: others on "
-                "the network could read the card number.", warning=True)
+                "the network could read what is filled.", warning=True)
             if not accepted:
                 raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED, "Fill cancelled")
         else:
             self._check_approval(card_id, entry.fingerprint, what, host, requester,
-                                 title="Allow credit card fill?", site=site)
+                                 title=f"Allow {kind} fill?", site=site)
 
         self._rate_limit()
         try:
             with self._card_lock:
-                exported = self.card.export_secret(sid)
+                exported = self.card.export_secret(entry.sid)
         except CardError as exc:
             raise self._handle_card_failure(exc) from exc
         self._export_times.append(self._last_export)
@@ -1033,16 +1083,12 @@ class Session:
         # The exported header is covered by the card's signature with the data
         header = exported.header
         if (exported.fingerprint != entry.fingerprint or header.fingerprint != entry.fingerprint
-                or header.type != SECRET_TYPE_CREDIT_CARD or bytes(header.label) != entry.raw_label):
-            audit.error("refused: credit card %d changed since the card was unlocked", sid)
+                or header.type != secret_type or bytes(header.label) != entry.raw_label):
+            audit.error("refused: %s %d changed since the card was unlocked", kind, entry.sid)
             raise AgentError(ErrorCode.ACTION_CANCELLED_OR_DENIED,
-                             "Credit card changed on the card: lock and unlock it")
-        try:
-            data = CreditCardData.decode(exported.data)
-        except CreditCardFormatError as exc:
-            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"Unreadable credit card: {exc}") from exc
-        audit.info("exported credit card %d for %s, requested by %s", sid, host, requester)
-        return entry.label, data
+                             f"The {kind} changed on the card: lock and unlock it")
+        audit.info("exported %s %d for %s, requested by %s", kind, entry.sid, host, requester)
+        return exported.data
 
     def save_credit_card(self, url: str, name: str, data: CreditCardData, requester: str) -> CreditCardEntry:
         """set-credit-card: stores a card submitted in a page of `url`, after the user confirms. The label gets the

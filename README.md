@@ -18,7 +18,7 @@ browser extension ──native messaging──▶ shim ──local socket──�
   exported), so it does not offer to save it again. `set-login` with the `uuid` of an entry with another login saves a
   new entry rather than renaming that one. `get-credit-cards` lists the credit cards on the card from their labels,
   `get-credit-card` returns one of them for a fill, and `set-credit-card` saves a card submitted in a page (see
-  Credit cards). Passkeys, groups, TOTP and Auto-Type are
+  Credit cards). `get-identities` and `get-identity` do the same for identities (see Identities). Passkeys, groups, TOTP and Auto-Type are
   not supported.
 
 ## Install for development (Linux, macOS)
@@ -96,6 +96,17 @@ page that is not HTTPS. Exports count towards the burst limit. pysatochip needs 
 When a form with a new card number is submitted, the extension offers to save it; `set-credit-card` then asks the
 user to confirm in the agent window and imports the card (label: cardholder name, shortened to fit, and the first and
 last 4 digits; empty descriptor).
+
+### Identities
+
+Identity secrets have type `0xC3`, subtype `0x00`, as specified in the "SeedKeeper Identity Object Format"
+(`identity.py`, byte-compatible with the reference implementation and with Satochip-Utils). The label holds the
+profile label, email, given and family names, and a flags byte (sex, honorific, name order); the secret holds phone,
+address, birthday, language, organization and the rest. The agent derives the 27 autocomplete attributes by the
+specification's rules. `get-identities` lists the identities from their labels with the attributes the header gives
+(`name` without the middle name, given and family names, honorific, email, sex), so the extension fills
+name-and-email forms without exporting anything; `get-identity` exports one identity for other fields, approved
+like a credit card fill.
 
 ## Derived passwords
 
@@ -209,7 +220,7 @@ tests/seedkeeper-agent.spec.ts --project=chromium` (Node 20+).
 - Lock on screen lock; checking the calling process on Windows/macOS; "card busy" hand-over to Satochip-Utils.
   When another program resets the card, the agent reconnects without resetting it again, locks and asks for the
   PIN; it does not release the reader when idle.
-- Editing or deleting credit cards, and updating a renewed card (same first and last digits): the extension does
-  not offer to save a card whose first and last digits are already on the Seedkeeper.
+- Credit cards and identities are created and edited with Satochip-Utils. The agent only saves new credit cards
+  submitted in a page; it does not update a renewed card (same first and last digits), nor save identities.
 - Packaging (PyInstaller, MSI, notarised PKG, .deb/.rpm/AppImage) and store extension IDs.
 - jCardSim-based tests against the real applet.
