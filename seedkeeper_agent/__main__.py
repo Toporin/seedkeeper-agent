@@ -143,6 +143,8 @@ def cmd_run(args) -> int:
     ui.on_lock = lambda: background(lambda: session.lock("locked from the tray"))
     ui.on_unlock = lambda: session.request_unlock("Seedkeeper Agent", force=True)
     ui.on_list_stored = lambda: background(session.show_stored_accounts)
+    ui.on_list_credit_cards = lambda: background(session.show_stored_credit_cards)
+    ui.on_list_identities = lambda: background(session.show_stored_identities)
     ui.on_list_derived = lambda: background(session.show_derived_accounts)
     ui.on_sync = lambda: background(session.show_sync)
     # the card is read off the GUI thread: it may wait for a passkey request to end

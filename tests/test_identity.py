@@ -177,3 +177,24 @@ def test_protocol_requires_association(ext, unlocked, card):
     assert ext.request("get-identities", keys=[])["errorCode"] == ErrorCode.ASSOCIATION_FAILED
     reply = ext.request("get-identity", uuid=str(sid), url="https://shop.example/", keys=[])
     assert reply["errorCode"] == ErrorCode.ASSOCIATION_FAILED
+
+
+def test_list_stored_identities(unlocked, card, ui):
+    from seedkeeper_agent.ui import StoredIdentity
+    add_identity(card)
+    # added by another program after unlock (the middle name is in the secret: not listed),
+    # an unknown subtype and an unreadable label
+    add_identity(card, Identity(label="Work", email="jp@company.be", given_name="Jean", family_name="Dupont",
+                                additional_name="Pierre"))
+    add_identity(card, subtype=0x01)
+    card.import_secret(SECRET_TYPE_IDENTITY, 0x00, b"\x05abc", b"")
+    exports = card.export_count
+    unlocked.show_stored_identities()
+    assert ui.shown_identities == [[StoredIdentity("Personal", "Jean-Pierre Dupont", "jp.dupont@example.be"),
+                                    StoredIdentity("Work", "Jean Dupont", "jp@company.be")]]
+    assert card.export_count == exports  # labels only
+
+    unlocked.lock("test")
+    unlocked.show_stored_identities()
+    assert ui.notifications[-1] == ("Stored identities", "Unlock the card first.")
+    assert len(ui.shown_identities) == 1

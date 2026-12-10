@@ -36,7 +36,8 @@ from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, 
 from .derived_store import Conflict, DerivedEntry, StoreError
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
-from .ui import DerivedAccounts, GeneratorRequest, StoredAccount, SyncReport, UserInterface
+from .ui import (DerivedAccounts, GeneratorRequest, StoredAccount, StoredCreditCard, StoredIdentity, SyncReport,
+                 UserInterface)
 
 logger = logging.getLogger(__name__)
 audit = logging.getLogger("seedkeeper_agent.audit")
@@ -562,16 +563,75 @@ class Session:
         """Password secrets with subtype 0x01 on the card, from a fresh list of the secret headers
         (so entries added by another program are listed too); no password is exported. Raises
         AgentError if the card is locked."""
-        self.card_id()
-        try:
-            with self._card_lock:
-                headers = self.card.list_headers()
-        except CardError as exc:
-            raise self._handle_card_failure(exc) from exc
+        headers = self._fresh_headers()
         accounts = [StoredAccount(h.meta.url, h.meta.login, h.fingerprint)
                     for h in headers if h.type == SECRET_TYPE_PASSWORD and h.meta is not None]
         self.touch()
         return sorted(accounts, key=lambda a: (a.domain, a.login, a.fingerprint))
+
+    def _fresh_headers(self) -> list:
+        """A fresh list of the secret headers (entries added by another program since unlock are
+        included); nothing is exported. Raises AgentError if the card is locked."""
+        self.card_id()
+        try:
+            with self._card_lock:
+                return self.card.list_headers()
+        except CardError as exc:
+            raise self._handle_card_failure(exc) from exc
+
+    def list_stored_credit_cards(self) -> List[StoredCreditCard]:
+        """Credit card secrets on the card, from a fresh list of the secret headers; nothing is
+        exported. Labels that cannot be decoded are skipped. Raises AgentError if the card is locked."""
+        cards = []
+        for h in self._fresh_headers():
+            if h.type != SECRET_TYPE_CREDIT_CARD or h.subtype != CREDIT_CARD_SUBTYPE:
+                continue
+            try:
+                label = CreditCardLabel.decode(h.label)
+            except CreditCardFormatError as exc:
+                logger.info("credit card %d not listed: %s", h.sid, exc)
+                continue
+            cards.append(StoredCreditCard(label.name, label.masked_number(), label.descriptor))
+        self.touch()
+        return sorted(cards, key=lambda c: (c.name.lower(), c.number, c.descriptor))
+
+    def list_stored_identities(self) -> List[StoredIdentity]:
+        """Identity secrets on the card, from a fresh list of the secret headers; nothing is
+        exported. Labels that cannot be decoded are skipped. Raises AgentError if the card is locked."""
+        identities = []
+        for h in self._fresh_headers():
+            if h.type != SECRET_TYPE_IDENTITY or h.subtype != identity.IDENTITY_SUBTYPE:
+                continue
+            try:
+                header = identity.decode_header(h.label)
+            except ValueError as exc:
+                logger.info("identity %d not listed: %s", h.sid, exc)
+                continue
+            identities.append(StoredIdentity(header.label, identity.autocomplete(header)["name"], header.email))
+        self.touch()
+        return sorted(identities, key=lambda i: (i.label.lower(), i.name.lower(), i.email.lower()))
+
+    def show_stored_credit_cards(self) -> None:
+        """Tray menu: show the credit cards stored on the card, or why they cannot be listed."""
+        try:
+            cards = self.list_stored_credit_cards()
+        except AgentError as exc:
+            message = "Unlock the card first." if exc.code == ErrorCode.DATABASE_NOT_OPENED else exc.message
+            self.ui.notify("Stored credit cards", message)
+            return
+        audit.info("stored credit cards listed from the tray (%d)", len(cards))
+        self.ui.show_stored_credit_cards(cards)
+
+    def show_stored_identities(self) -> None:
+        """Tray menu: show the identities stored on the card, or why they cannot be listed."""
+        try:
+            identities = self.list_stored_identities()
+        except AgentError as exc:
+            message = "Unlock the card first." if exc.code == ErrorCode.DATABASE_NOT_OPENED else exc.message
+            self.ui.notify("Stored identities", message)
+            return
+        audit.info("stored identities listed from the tray (%d)", len(identities))
+        self.ui.show_stored_identities(identities)
 
     def applet_version(self):
         """Version of the inserted card's Seedkeeper applet (About window), or None."""

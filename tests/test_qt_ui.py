@@ -290,3 +290,28 @@ print(json.dumps({"plain": "Seedkeeper-Browser" in plain and "not running" not i
                   "warned": "smartcard service is not running" in warned and "Install pcscd" in warned}))
 """)
     assert result == {"plain": True, "warned": True}
+
+
+def test_stored_credit_cards_and_identities_dialogs():
+    result = run_qt("""
+from seedkeeper_agent.qt_ui import StoredCreditCardsDialog, StoredIdentitiesDialog
+from seedkeeper_agent.ui import StoredCreditCard, StoredIdentity
+cards = StoredCreditCardsDialog([StoredCreditCard("John Doe", "4111 **** **** 1111", ""),
+                                 StoredCreditCard("Ann Lee", "3782 **** **** 0005", "Work")])
+one = StoredCreditCardsDialog([StoredCreditCard("John Doe", "4111 **** **** 1111", "")])
+ids = StoredIdentitiesDialog([StoredIdentity("Personal", "Jean-Pierre Dupont", "jp.dupont@example.be"),
+                              StoredIdentity("Work", "Jean Dupont", "jp@company.be")])
+no_cards, no_ids = StoredCreditCardsDialog([]), StoredIdentitiesDialog([])
+print(json.dumps({"cards": rows(cards.table), "cards_labels": labels(cards), "one": labels(one),
+                  "ids": rows(ids.table), "ids_labels": labels(ids), "titles": [cards.windowTitle(), ids.windowTitle()],
+                  "no_cards": labels(no_cards), "no_ids": labels(no_ids),
+                  "no_tables": no_cards.table is None and no_ids.table is None}))
+""")
+    assert result["cards"] == [["Ann Lee", "3782 **** **** 0005", "Work"], ["John Doe", "4111 **** **** 1111", ""]]
+    assert "2 credit cards" in result["cards_labels"] and "1 credit card" in result["one"]
+    assert result["ids"] == [["Jean Dupont", "jp@company.be", "Work"],
+                             ["Jean-Pierre Dupont", "jp.dupont@example.be", "Personal"]]
+    assert "2 identities" in result["ids_labels"]
+    assert result["titles"] == ["Seedkeeper - Stored credit cards", "Seedkeeper - Stored identities"]
+    assert "No credit card is stored" in result["no_cards"] and "No identity is stored" in result["no_ids"]
+    assert result["no_tables"]

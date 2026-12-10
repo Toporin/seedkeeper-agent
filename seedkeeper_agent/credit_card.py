@@ -91,6 +91,12 @@ class CreditCardLabel:
         descriptor, name, first, last = _unpack(bytes(raw), 4)
         return cls(_text(descriptor), _text(name), decode_digits(first), decode_digits(last))
 
+    def masked_number(self) -> str:
+        """e.g. "0123 **** **** 4567"; a missing part is masked too; empty without digits."""
+        if not (self.first_digits or self.last_digits):
+            return ""
+        return f"{self.first_digits or '****'} **** **** {self.last_digits or '****'}"
+
     def title(self) -> str:
         """e.g. "John Doe - 0123 **** **** 4567"."""
         digits = " **** **** ".join(d for d in (self.first_digits, self.last_digits) if d)

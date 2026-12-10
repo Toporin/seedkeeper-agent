@@ -332,41 +332,76 @@ class GeneratorDialog(QDialog):
                                ptype=self.options.ptype(), length=self.options.length_value())
 
 
-class StoredAccountsDialog(QDialog):
+class StoredObjectsDialog(QDialog):
+    """Table of objects stored on the card, read from the secret headers (no secret shown)."""
+
+    def __init__(self, title, columns, rows, counted, empty_text, lines=()):
+        super().__init__()
+        self.setWindowTitle(f"Seedkeeper - {title}")
+        self.resize(640, 420)
+        layout = QVBoxLayout(self)
+        self.table = None
+        layout.addWidget(QLabel(f"<b>Stored on the card</b>: {len(rows)} {counted}"))
+        if not rows:
+            layout.addWidget(QLabel(empty_text))
+        else:
+            table = QTableWidget(len(rows), len(columns))
+            table.setHorizontalHeaderLabels(columns)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.verticalHeader().setVisible(False)
+            for row, values in enumerate(rows):
+                for col, value in enumerate(values):
+                    table.setItem(row, col, QTableWidgetItem(value))
+            table.setSortingEnabled(True)
+            table.sortItems(0, Qt.AscendingOrder)  # enabling sorting alone sorts by the first column descending
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.horizontalHeader().setStretchLastSection(True)
+            layout.addWidget(table)
+            self.table = table
+        for line in lines:
+            layout.addWidget(QLabel(line))
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+def _plural(count, word, plural=None):
+    return word if count == 1 else (plural or word + "s")
+
+
+class StoredAccountsDialog(StoredObjectsDialog):
     """Logins stored on the card as Password secrets (no password shown)."""
 
     COLUMNS = ("Domain", "Login", "Fingerprint")
 
     def __init__(self, accounts, memory=None):
-        super().__init__()
-        self.setWindowTitle("Seedkeeper - Stored password accounts")
-        self.resize(640, 420)
-        layout = QVBoxLayout(self)
-        self.table = None
-        count = len(accounts)
-        layout.addWidget(QLabel(f"<b>Stored on the card</b>: {count} account{'s' if count != 1 else ''}"))
-        if not accounts:
-            layout.addWidget(QLabel("No password is stored on the card yet."))
-        else:
-            table = QTableWidget(count, len(self.COLUMNS))
-            table.setHorizontalHeaderLabels(self.COLUMNS)
-            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-            table.setSelectionBehavior(QAbstractItemView.SelectRows)
-            table.verticalHeader().setVisible(False)
-            for row, a in enumerate(accounts):
-                for col, value in enumerate((a.domain, a.login, a.fingerprint)):
-                    table.setItem(row, col, QTableWidgetItem(value))
-            table.setSortingEnabled(True)
-            table.sortItems(0, Qt.AscendingOrder)  # enabling sorting alone sorts by domain descending
-            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-            table.horizontalHeader().setStretchLastSection(True)
-            layout.addWidget(table)
-            self.table = table
-        for line in describe_memory(memory):
-            layout.addWidget(QLabel(line))
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        super().__init__("Stored password accounts", self.COLUMNS,
+                         [(a.domain, a.login, a.fingerprint) for a in accounts], _plural(len(accounts), "account"),
+                         "No password is stored on the card yet.", describe_memory(memory))
+
+
+class StoredCreditCardsDialog(StoredObjectsDialog):
+    """Credit cards stored on the card, from their labels (no number, expiry date or code shown)."""
+
+    COLUMNS = ("Cardholder", "Card number", "Description")
+
+    def __init__(self, cards):
+        super().__init__("Stored credit cards", self.COLUMNS,
+                         [(c.name, c.number, c.descriptor) for c in cards], _plural(len(cards), "credit card"),
+                         "No credit card is stored on the card yet.")
+
+
+class StoredIdentitiesDialog(StoredObjectsDialog):
+    """Identities stored on the card, from their labels (no address, phone or birthday shown)."""
+
+    COLUMNS = ("Name", "Email", "Profile")
+
+    def __init__(self, identities):
+        super().__init__("Stored identities", self.COLUMNS,
+                         [(i.name, i.email, i.label) for i in identities],
+                         _plural(len(identities), "identity", "identities"),
+                         "No identity is stored on the card yet.")
 
 
 class DerivedAccountsDialog(QDialog):
@@ -843,6 +878,8 @@ class QtUserInterface(UserInterface):
         self.on_lock: Optional[Callable[[], None]] = None
         self.on_unlock: Optional[Callable[[], None]] = None
         self.on_list_stored: Optional[Callable[[], None]] = None
+        self.on_list_credit_cards: Optional[Callable[[], None]] = None
+        self.on_list_identities: Optional[Callable[[], None]] = None
         self.on_list_derived: Optional[Callable[[], None]] = None
         self.on_sync: Optional[Callable[[], None]] = None
         self.on_about: Optional[Callable[[], None]] = None  # reads the card, then calls show_about()
@@ -863,6 +900,8 @@ class QtUserInterface(UserInterface):
         menu.addAction(self._status_action)
         menu.addSeparator()
         for text, attr in (("Unlock card...", "on_unlock"), ("Lock card", "on_lock"),
+                           ("List stored credit card objects", "on_list_credit_cards"),
+                           ("List stored identity objects", "on_list_identities"),
                            ("List stored password accounts", "on_list_stored"),
                            ("List derived password accounts", "on_list_derived"),
                            ("Sync login databases...", "on_sync")):
@@ -989,6 +1028,22 @@ class QtUserInterface(UserInterface):
     def show_stored_accounts(self, accounts, memory=None):
         def show():
             dialog = StoredAccountsDialog(accounts, memory)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
+
+    def show_stored_credit_cards(self, cards):
+        def show():
+            dialog = StoredCreditCardsDialog(cards)
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        self._call(show)
+
+    def show_stored_identities(self, identities):
+        def show():
+            dialog = StoredIdentitiesDialog(identities)
             dialog.raise_()
             dialog.activateWindow()
             dialog.exec()

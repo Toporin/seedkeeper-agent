@@ -146,6 +146,9 @@ When a form with a new card number is submitted, the extension offers to save it
 user to confirm in the agent window and imports the card (label: cardholder name, shortened to fit, and the first and
 last 4 digits; empty descriptor).
 
+The tray menu's **List stored credit card objects** lists the credit cards on the unlocked card: cardholder name,
+masked number and descriptor, read from the secret headers (nothing is exported).
+
 ### Identities
 
 Identity secrets have type `0xC3`, subtype `0x00`, as specified in the "SeedKeeper Identity Object Format"
@@ -157,6 +160,9 @@ specification's rules. `get-identities` lists the identities from their labels w
 (`name` without the middle name, given and family names, honorific, email, sex), so the extension fills
 name-and-email forms without exporting anything; `get-identity` exports one identity for other fields, approved
 like a credit card fill.
+
+The tray menu's **List stored identity objects** lists the identities on the unlocked card: name (without the
+middle name), email and profile label, read from the secret headers (nothing is exported).
 
 ## Derived passwords
 

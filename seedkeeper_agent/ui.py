@@ -39,6 +39,22 @@ class StoredAccount:
 
 
 @dataclass
+class StoredCreditCard:
+    """A credit card secret (type 0xC2) stored on the card, from its label (list in the tray menu)."""
+    name: str  # cardholder name
+    number: str  # masked, e.g. "4111 **** **** 1111"
+    descriptor: str
+
+
+@dataclass
+class StoredIdentity:
+    """An identity secret (type 0xC3) stored on the card, from its label (list in the tray menu)."""
+    label: str  # profile label, e.g. "Personal"
+    name: str  # without the middle name, which is in the secret
+    email: str
+
+
+@dataclass
 class DerivedAccounts:
     """Derived passwords saved for one master password on the card (list in the tray menu)."""
     fingerprint: str
@@ -150,6 +166,18 @@ class UserInterface:
             logger.info("  %s  %s  %s", a.domain, a.login or "(no login)", a.fingerprint)
         for line in describe_memory(memory):
             logger.info("%s", line)
+
+    def show_stored_credit_cards(self, cards: List[StoredCreditCard]) -> None:
+        """Show the credit cards stored on the card, from their labels (no number, date or code)."""
+        logger.info("%d credit cards stored on the card", len(cards))
+        for c in cards:
+            logger.info("  %s  %s  %s", c.name or "(no name)", c.number or "(no digits)", c.descriptor)
+
+    def show_stored_identities(self, identities: List[StoredIdentity]) -> None:
+        """Show the identities stored on the card, from their labels (no secret data)."""
+        logger.info("%d identities stored on the card", len(identities))
+        for i in identities:
+            logger.info("  %s  %s  %s", i.label, i.name or "(no name)", i.email or "(no email)")
 
     def show_derived_accounts(self, groups: List[DerivedAccounts]) -> None:
         """Show the derived password accounts (no password)."""
@@ -342,6 +370,8 @@ class ScriptedUserInterface(UserInterface):
         self.shown_accounts: List[List[DerivedAccounts]] = []
         self.shown_stored: List[List[StoredAccount]] = []
         self.shown_memory: List[Optional[dict]] = []
+        self.shown_cards: List[List[StoredCreditCard]] = []
+        self.shown_identities: List[List[StoredIdentity]] = []
         self.sync_reports: List[SyncReport] = []
         self.sync_progress: List[str] = []
         self.choices = []
@@ -374,6 +404,12 @@ class ScriptedUserInterface(UserInterface):
     def show_stored_accounts(self, accounts, memory=None):
         self.shown_stored.append(accounts)
         self.shown_memory.append(memory)
+
+    def show_stored_credit_cards(self, cards):
+        self.shown_cards.append(cards)
+
+    def show_stored_identities(self, identities):
+        self.shown_identities.append(identities)
 
     def show_derived_accounts(self, groups):
         self.shown_accounts.append(groups)

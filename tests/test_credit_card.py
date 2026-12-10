@@ -43,6 +43,9 @@ def test_label_encoding():
     assert CreditCardLabel(name="Jo").encode() == b"\x00\x02Jo"
     assert CreditCardLabel.decode(b"\x00\x02Jo") == CreditCardLabel(name="Jo")
     assert CreditCardLabel(descriptor="Work card").title() == "Work card"
+    assert CreditCardLabel(first_digits="0123", last_digits="4567").masked_number() == "0123 **** **** 4567"
+    assert CreditCardLabel(last_digits="4567").masked_number() == "**** **** **** 4567"
+    assert CreditCardLabel(name="Jo").masked_number() == ""
 
 
 def test_data_roundtrip():
@@ -195,3 +198,23 @@ def test_save_credit_card_cancelled(unlocked, card, ui):
         unlocked.save_credit_card("https://shop.example/", "Jo", CreditCardData(number="4111111111111111"), "B")
     assert exc.value.code == ErrorCode.ACTION_CANCELLED_OR_DENIED
     assert unlocked.list_credit_cards() == []
+
+
+def test_list_stored_credit_cards(unlocked, card, ui):
+    from seedkeeper_agent.ui import StoredCreditCard
+    add_card(card)
+    # added by another program after unlock, an unknown subtype and an unreadable label
+    add_card(card, CreditCardLabel(descriptor="Work", name="ann lee", last_digits="0005"),
+             CreditCardData(number="378282246310005"))
+    add_card(card, subtype=0x01)
+    card.import_secret(SECRET_TYPE_CREDIT_CARD, 0x00, b"\x05abc", b"")
+    exports = card.export_count
+    unlocked.show_stored_credit_cards()
+    assert ui.shown_cards == [[StoredCreditCard("ann lee", "**** **** **** 0005", "Work"),
+                               StoredCreditCard("John Doe", "4111 **** **** 1111", "")]]
+    assert card.export_count == exports  # labels only
+
+    unlocked.lock("test")
+    unlocked.show_stored_credit_cards()
+    assert ui.notifications[-1] == ("Stored credit cards", "Unlock the card first.")
+    assert len(ui.shown_cards) == 1

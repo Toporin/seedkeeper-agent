@@ -35,6 +35,8 @@ Passkeys:
   agent for each use
 
 Tray menu:
+- List stored credit card objects (cardholder name and masked number) and identity objects (name and email), read
+  from the secret headers
 - List stored password accounts, with the number of secrets on the card and its free and total memory
 - List derived password accounts
 - About window, with the card's Seedkeeper applet version
