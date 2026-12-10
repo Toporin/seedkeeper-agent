@@ -129,7 +129,8 @@ label convention of early test builds, are deprecated and ignored.
 
 ### Credit cards
 
-Credit card secrets have type `0xC2`, subtype `0x00` (`credit_card.py`). Label and secret data are size-prefixed fields
+Credit card secrets have type `0xC2`, subtype `0x00` (`credit_card.py`; full format, fill rules and worked examples:
+[specification-credit-card-object-format.md](specification-credit-card-object-format.md)). Label and secret data are size-prefixed fields
 (`[size(1b) | bytes]`, each field may be empty, trailing empty fields may be left out):
 
 - header label (127 bytes at most): `descriptor | cc_name | cc_first_digits | cc_last_digits`;
@@ -148,7 +149,8 @@ last 4 digits; empty descriptor).
 ### Identities
 
 Identity secrets have type `0xC3`, subtype `0x00`, as specified in the "SeedKeeper Identity Object Format"
-(`identity.py`, byte-compatible with the reference implementation and with Satochip-Utils). The label holds the
+([specification-identity-object-format.md](specification-identity-object-format.md);
+`identity.py`, byte-compatible with the reference implementation and with Satochip-Utils). The label holds the
 profile label, email, given and family names, and a flags byte (sex, honorific, name order); the secret holds phone,
 address, birthday, language, organization and the rest. The agent derives the 27 autocomplete attributes by the
 specification's rules. `get-identities` lists the identities from their labels with the attributes the header gives
