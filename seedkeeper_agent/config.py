@@ -106,6 +106,10 @@ class Config:
         self.associations: Dict[str, Dict[str, dict]] = {}
         # card_id -> "fingerprint|host" -> "allow" | "deny"
         self.approvals: Dict[str, Dict[str, str]] = {}
+        # Extension IDs given to 'install --chrome-id/--firefox-id', added to constants.EXTENSION_IDS
+        self.extension_ids: Dict[str, list] = {"chromium": [], "firefox": []}
+        # Set after the first start of a packaged agent (welcome window, login autostart turned on once)
+        self.first_run_done = False
         self.load()
 
     def load(self) -> None:
@@ -121,11 +125,15 @@ class Config:
             self.settings["approval_mode"] = DEFAULT_SETTINGS["approval_mode"]
         self.associations = data.get("associations", {})
         self.approvals = data.get("approvals", {})
+        ids = data.get("extension_ids", {})
+        self.extension_ids = {k: [i for i in ids.get(k, []) if isinstance(i, str)] for k in ("chromium", "firefox")}
+        self.first_run_done = bool(data.get("first_run_done", False))
 
     def save(self) -> None:
         with self._lock:
             ensure_private_dir(self.path.parent)
-            data = {"settings": self.settings, "associations": self.associations, "approvals": self.approvals}
+            data = {"settings": self.settings, "associations": self.associations, "approvals": self.approvals,
+                    "extension_ids": self.extension_ids, "first_run_done": self.first_run_done}
             tmp = self.path.with_suffix(".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:

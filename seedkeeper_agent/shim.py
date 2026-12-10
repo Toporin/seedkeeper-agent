@@ -8,6 +8,7 @@ owns the card and serves them all.
 
 import logging
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from pathlib import Path
 from .config import Config
 from .framing import (NATIVE_HEADER, SOCKET_HEADER, FrameError, decode_json, encode_json, read_frame,
                       write_frame)
-from .paths import runtime_dir, socket_address
+from .paths import agent_command, app_bundle, runtime_dir, socket_address
 
 logger = logging.getLogger("seedkeeper_agent.shim")
 
@@ -63,30 +64,50 @@ def connect(address: str) -> _SocketStream:
     return _SocketStream(sock=sock)
 
 
+def is_native_messaging_launch(argv) -> bool:
+    """Whether a browser started this program as its native messaging host. Chrome passes the caller origin
+    (chrome-extension://.../, then --parent-window=... on Windows); Firefox passes the manifest path, then the
+    extension ID. Lets a single program (the AppImage) act as both the agent and the shim."""
+    if argv and argv[0].startswith("chrome-extension://"):
+        return True
+    return len(argv) >= 2 and argv[0].lower().endswith(".json") and ("@" in argv[1] or argv[1].startswith("{"))
+
+
 def _agent_command():
-    if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).with_name("seedkeeper-agent" + (".exe" if sys.platform == "win32" else ""))
-        return [str(exe), "run"]
-    return [sys.executable, "-m", "seedkeeper_agent", "run"]
+    """The agent, plus SEEDKEEPER_AGENT_ARGS (end-to-end tests: --mock-card ...)."""
+    extra = shlex.split(os.environ.get("SEEDKEEPER_AGENT_ARGS", ""))
+    bundle = app_bundle()
+    if bundle is not None:
+        # macOS: started by LaunchServices as its own app, not as a child of the browser
+        return ["/usr/bin/open", "-g", "-a", str(bundle)] + (["--args", "run", *extra] if extra else [])
+    return agent_command() + extra
 
 
-def start_agent() -> bool:
-    """Start the agent detached, at most once every AUTOSTART_MIN_INTERVAL_SECONDS."""
+def _popen_detached(cmd) -> None:
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    if sys.platform != "win32":
+        subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        return
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        # Out of the browser's job object, which kills its processes when the browser closes
+        subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+    except PermissionError:  # the job does not allow breaking away
+        subprocess.Popen(cmd, creationflags=flags, **kwargs)
+
+
+def start_agent(force: bool = False) -> bool:
+    """Start the agent detached, at most once every AUTOSTART_MIN_INTERVAL_SECONDS (unless force: the user asked)."""
     stamp = runtime_dir() / "autostart.stamp"
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        if stamp.exists() and time.time() - stamp.stat().st_mtime < AUTOSTART_MIN_INTERVAL_SECONDS:
+        if not force and stamp.exists() and time.time() - stamp.stat().st_mtime < AUTOSTART_MIN_INTERVAL_SECONDS:
             return True  # recently started: just wait for it
         stamp.touch()
     except OSError:
         pass
-    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(_agent_command(), **kwargs)
+        _popen_detached(_agent_command())
         return True
     except OSError as exc:
         logger.error("cannot start the agent: %s", exc)
@@ -128,6 +149,10 @@ def browser_name() -> str:
 AGENT_CONNECTED = {"action": "agent-connected"}
 # Sent to the browser when the agent goes away: the extension shows the card as locked.
 DATABASE_LOCKED = {"action": "database-locked"}
+# Sent to the browser when the agent is not reachable (at launch, or after DATABASE_LOCKED): the extension offers
+# to start it, which it asks with START_AGENT. Neither is part of the agent protocol.
+AGENT_DISCONNECTED = {"action": "agent-disconnected"}
+START_AGENT = "start-agent"
 RECONNECT_INTERVAL_SECONDS = 1.0
 NOT_RUNNING_ERROR_CODE = 1  # DATABASE_NOT_OPENED: the extension shows the card as locked
 NOT_RUNNING_MESSAGE = "Seedkeeper Agent is not running"
@@ -173,6 +198,7 @@ class Shim:
             except OSError as exc:
                 if first:
                     logger.warning("%s (%s); retrying", NOT_RUNNING_MESSAGE, exc)
+                    self.send_browser(encode_json(AGENT_DISCONNECTED))
                 agent = None
             if agent is not None:
                 with self._agent_lock:
@@ -197,11 +223,30 @@ class Shim:
                 agent.close()
                 logger.warning("Seedkeeper Agent disconnected; waiting for it to come back")
                 self.send_browser(encode_json(DATABASE_LOCKED))
+                self.send_browser(encode_json(AGENT_DISCONNECTED))
             time.sleep(RECONNECT_INTERVAL_SECONDS)
+
+    def start_agent_request(self) -> None:
+        """The user clicked "Start Seedkeeper Agent" in the extension. The agent loop then connects to it
+        and sends agent-connected."""
+        with self._agent_lock:
+            running = self.agent is not None
+        if running or start_agent(force=True):
+            self.send_browser(encode_json({"action": START_AGENT, "success": "true"}))
+        else:
+            self.send_browser(encode_json({"action": START_AGENT, "errorCode": NOT_RUNNING_ERROR_CODE,
+                                           "error": "Cannot start the Seedkeeper Agent"}))
 
     def forward(self, payload: bytes) -> None:
         """Browser to agent. Without an agent, answer the request with an error at once:
         the extension waits for a reply to most requests and would hang otherwise."""
+        try:
+            action = decode_json(payload).get("action", "")
+        except (ValueError, FrameError):
+            action = ""
+        if action == START_AGENT:
+            self.start_agent_request()
+            return
         with self._agent_lock:
             agent = self.agent
             if agent is not None:
@@ -210,10 +255,6 @@ class Shim:
                     return
                 except OSError as exc:
                     logger.debug("write to agent failed: %s", exc)
-        try:
-            action = decode_json(payload).get("action", "")
-        except (ValueError, FrameError):
-            action = ""
         self.send_browser(encode_json({"action": action, "errorCode": NOT_RUNNING_ERROR_CODE,
                                        "error": NOT_RUNNING_MESSAGE}))
 

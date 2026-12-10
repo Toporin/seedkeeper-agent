@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 from . import __version__
 from .config import APPROVAL_MODES, DEFAULT_SETTINGS, SETTING_HINTS, Config
-from .constants import MAX_FIELD_BYTES
+from .constants import AGENT_DOWNLOAD_URL, EXTENSION_DOWNLOAD_URL, MAX_FIELD_BYTES
 from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
                          describe_length, describe_type, generated_entropy, random_password)
 from .strength import rating
@@ -515,8 +515,12 @@ def describe_applet_version(version) -> str:
 
 
 class SettingsDialog(QDialog):
-    """Tray menu "Settings...": the settings of config.json, and removal of the browser
-    associations and remembered approvals. Nothing is written before "Save changes"."""
+    """Tray menu "Settings...": the settings of config.json, start at login, and removal of the browser
+    associations and remembered approvals. Nothing is written before "Save changes".
+
+    system: the install module (tests pass a fake): autostart_enabled(), set_autostart(), registered(), register(),
+    uninstall(). removable: show "Remove from this computer..." (AppImage and macOS app, which have no uninstaller);
+    on_removed is then called, to quit."""
 
     LABELS = {
         "idle_timeout_minutes": "Lock after inactivity (minutes)",
@@ -542,9 +546,13 @@ class SettingsDialog(QDialog):
         "export_min_interval_seconds": (0.0, 60.0),
     }
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, system=None, removable: bool = False, on_removed=None):
         super().__init__()
         self.config = config
+        if system is None:
+            from . import install as system
+        self.system = system
+        self.on_removed = on_removed
         self.setWindowTitle("Seedkeeper - Settings")
         self.clear_associations = False
         self.clear_approvals = False
@@ -580,8 +588,33 @@ class SettingsDialog(QDialog):
                 row_label.setToolTip(hint)
                 form.addRow(row_label, widget)
             self.widgets[key] = widget
+        self.autostart = QCheckBox("Start the agent at login")
+        self.autostart.setToolTip("Start the agent when you log in, so that the card is ready before a browser "
+                                  "needs it. Without it, a browser starts the agent when it needs it (setting "
+                                  "above).")
+        self.autostart_was = self._autostart_enabled()
+        self.autostart.setChecked(self.autostart_was)
+        form.insertRow(0, self.autostart)
         layout.addLayout(form)
         self.set_values(config.settings)
+
+        hosts = QGroupBox("Browser registration")
+        hosts_layout = QFormLayout(hosts)
+        self.registration_label = QLabel()
+        self.registration_label.setWordWrap(True)
+        register = QPushButton("Register again")
+        register.setToolTip("Write again the files that let browsers start the agent (e.g. for a browser installed "
+                            "since).")
+        register.clicked.connect(self.register_again)
+        hosts_layout.addRow(self.registration_label, register)
+        if removable:
+            remove = QPushButton("Remove from this computer...")
+            remove.setToolTip("Remove the browser registration and the start at login, then quit. Delete the "
+                              "application afterwards. Your settings are kept.")
+            remove.clicked.connect(self.remove_from_computer)
+            hosts_layout.addRow(QLabel("Before deleting the application:"), remove)
+        layout.addWidget(hosts)
+        self._show_registration()
 
         stored = QGroupBox("Browsers and approvals")
         stored_layout = QFormLayout(stored)
@@ -662,6 +695,42 @@ class SettingsDialog(QDialog):
         self.associations_button.setEnabled(not self.clear_associations and self.config.association_count() > 0)
         self.approvals_button.setEnabled(not self.clear_approvals and self.config.approval_count() > 0)
 
+    def _autostart_enabled(self) -> bool:
+        try:
+            return bool(self.system.autostart_enabled())
+        except OSError as exc:
+            logger.warning("cannot read the login autostart: %s", exc)
+            return False
+
+    def _show_registration(self) -> None:
+        try:
+            browsers = list(self.system.registered())
+        except OSError:
+            browsers = []
+        self.registration_label.setText("Registered for: " + ", ".join(browsers) if browsers else
+                                        "Not registered with any browser.")
+
+    def register_again(self) -> None:
+        try:
+            self.system.register(self.config.extension_ids)
+        except OSError as exc:
+            QMessageBox.warning(self, "Seedkeeper - Settings", f"Registration failed: {exc}")
+        self._show_registration()
+
+    def remove_from_computer(self) -> None:
+        if not self.ask("Remove", "Remove the browser registration and the start at login, and quit the agent?\n"
+                                  "Your settings and accounts databases are kept."):
+            return
+        try:
+            removed = self.system.uninstall()
+        except OSError as exc:
+            QMessageBox.warning(self, "Seedkeeper - Settings", f"Removal failed: {exc}")
+            return
+        audit.info("removed from this computer: %s", ", ".join(removed) or "nothing to remove")
+        super().reject()
+        if self.on_removed is not None:
+            self.on_removed()
+
     def remove_associations(self) -> None:
         self.clear_associations = True
         self._show_counts()
@@ -678,13 +747,15 @@ class SettingsDialog(QDialog):
                                         "remembered approvals?\nNothing is written before you click Save changes."):
             return
         self.set_values(DEFAULT_SETTINGS)
+        self.autostart.setChecked(True)
         self.clear_associations = self.clear_approvals = True
         self._show_counts()
         self.status.setText("Default configuration restored in this window: click Save changes to write it.")
 
     def has_changes(self) -> bool:
         current = {k: self.config.settings.get(k) for k in DEFAULT_SETTINGS}
-        return self.values() != current or self.clear_associations or self.clear_approvals
+        return (self.values() != current or self.clear_associations or self.clear_approvals
+                or self.autostart.isChecked() != self.autostart_was)
 
     def save(self) -> None:
         try:
@@ -692,6 +763,13 @@ class SettingsDialog(QDialog):
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Seedkeeper - Settings", f"The settings were not saved: {exc}")
             return
+        if self.autostart.isChecked() != self.autostart_was:
+            try:
+                self.system.set_autostart(self.autostart.isChecked())
+            except OSError as exc:
+                QMessageBox.warning(self, "Seedkeeper - Settings", f"Start at login not changed: {exc}")
+                return
+            audit.info("start at login %s from the tray", "enabled" if self.autostart.isChecked() else "disabled")
         audit.info("settings saved from the tray%s%s", ", associations removed" if self.clear_associations else "",
                     ", approvals removed" if self.clear_approvals else "")
         self.accept()
@@ -700,6 +778,35 @@ class SettingsDialog(QDialog):
         if self.has_changes() and not self.ask("Settings", "Close without saving the changes?"):
             return
         super().reject()
+
+
+class WelcomeDialog(QDialog):
+    """First start of a packaged agent: what to do next. pcsc_error: the smartcard service is not reachable
+    (Linux without pcscd), with the message to show."""
+
+    def __init__(self, pcsc_error: str = ""):
+        super().__init__()
+        self.setWindowTitle("Seedkeeper Agent")
+        layout = QVBoxLayout(self)
+        warning = (f'<p><b>The smartcard service is not running.</b><br>{_escape(pcsc_error)}</p>'
+                   if pcsc_error else "")
+        self.text = QLabel(
+            "<p><b>Seedkeeper Agent is installed.</b></p>"
+            "<p>It starts with your session and when a browser needs it. Its icon in the system tray gives the "
+            "card's state, the settings, and Quit.</p>"
+            f"{warning}"
+            "<p>Next: install the <b>Seedkeeper-Browser</b> extension in your browser "
+            f'(<a href="{EXTENSION_DOWNLOAD_URL}">{EXTENSION_DOWNLOAD_URL}</a>), click its icon, then '
+            "<b>Connect</b>, and accept in the window the agent opens.</p>"
+            f'<p>Updates: <a href="{AGENT_DOWNLOAD_URL}">{AGENT_DOWNLOAD_URL}</a></p>')
+        self.text.setTextFormat(Qt.RichText)
+        self.text.setWordWrap(True)
+        self.text.setOpenExternalLinks(True)
+        self.text.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        layout.addWidget(self.text)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
 
 
 class AboutDialog(QDialog):
@@ -740,7 +847,9 @@ class QtUserInterface(UserInterface):
         self.on_sync: Optional[Callable[[], None]] = None
         self.on_about: Optional[Callable[[], None]] = None  # reads the card, then calls show_about()
         self.config: Optional[Config] = None  # edited by the Settings window
+        self.removable = False  # Settings window: offer "Remove from this computer..."
         self.on_quit: Optional[Callable[[], None]] = None
+        self._settings_open = False
 
     def setup_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -776,9 +885,25 @@ class QtUserInterface(UserInterface):
 
     def show_settings(self):
         """Tray menu "Settings..." (on the GUI thread)."""
-        if self.config is None:
+        if self.config is None or self._settings_open:
             return
-        dialog = SettingsDialog(self.config)
+        self._settings_open = True
+        try:
+            dialog = SettingsDialog(self.config, removable=self.removable,
+                                    on_removed=lambda: self._callback("on_quit"))
+            dialog.raise_()
+            dialog.activateWindow()
+            dialog.exec()
+        finally:
+            self._settings_open = False
+
+    def request_settings(self):
+        """From any thread, without waiting: the agent was started again (menu entry, Launchpad...)."""
+        self._bridge.job.emit(self.show_settings, concurrent.futures.Future())
+
+    def show_welcome(self, pcsc_error: str = ""):
+        """First start of a packaged agent (GUI thread)."""
+        dialog = WelcomeDialog(pcsc_error)
         dialog.raise_()
         dialog.activateWindow()
         dialog.exec()

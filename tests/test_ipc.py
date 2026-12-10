@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -64,11 +65,12 @@ def running_server(server_thread):
 class ShimProcess:
     """Plays the browser: launches the shim and speaks native messaging to it."""
 
-    def __init__(self, address, tmp_path):
-        env = dict(os.environ, SEEDKEEPER_AGENT_SOCKET=address, XDG_CONFIG_HOME=str(tmp_path / "cfg"))
+    def __init__(self, address, tmp_path, env=None):
+        env = dict(os.environ, SEEDKEEPER_AGENT_SOCKET=address, XDG_CONFIG_HOME=str(tmp_path / "cfg"),
+                   XDG_RUNTIME_DIR=str(tmp_path / "run"), **(env or {}))
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "seedkeeper_agent.shim", "chrome-extension://abcdefghijklmnop/"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, bufsize=0)  # select() sees every message
 
     def send(self, message):
         payload = json.dumps(message).encode()
@@ -79,8 +81,17 @@ class ShimProcess:
     def read(self, timeout=10):
         if not select.select([self.proc.stdout], [], [], timeout)[0]:
             raise TimeoutError("no message from the shim")
-        (length,) = struct.unpack("=I", self.proc.stdout.read(4))
-        return json.loads(self.proc.stdout.read(length))
+        (length,) = struct.unpack("=I", self._read_exact(4))
+        return json.loads(self._read_exact(length))
+
+    def _read_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.proc.stdout.read(n - len(data))
+            if not chunk:
+                raise EOFError("shim closed its output")
+            data += chunk
+        return data
 
     def close(self):
         self.proc.stdin.close()
@@ -142,6 +153,7 @@ def test_shim_survives_agent_restart(server_thread, tmp_path, card):
 
     server_thread.stop()  # e.g. Ctrl+C on the agent
     assert shim.read() == {"action": "database-locked"}
+    assert shim.read() == {"action": "agent-disconnected"}
     reply = ext.request("get-databasehash")  # answered by the shim, without waiting
     assert reply["errorCode"] == 1 and "not running" in reply["error"]
     assert shim.proc.poll() is None  # still alive
@@ -158,6 +170,7 @@ def test_shim_waits_for_an_agent_started_later(unlocked, tmp_path, card):
     st = ServerThread(unlocked, str(tmp_path / "late" / "agent.sock"))
     shim = ShimProcess(st.address, tmp_path)
     try:
+        assert shim.read() == {"action": "agent-disconnected"}  # the extension then offers to start it
         reply = shim.send({"action": "change-public-keys", "publicKey": "x", "nonce": "x", "clientID": "x"})
         assert reply == {"action": "change-public-keys", "errorCode": 1, "error": "Seedkeeper Agent is not running"}
         st.start()
@@ -177,4 +190,37 @@ def test_shim_exits_cleanly_when_browser_closes_while_agent_down(server_thread, 
     FakeExtension(shim.send).change_public_keys()
     server_thread.stop()
     assert shim.read() == {"action": "database-locked"}
+    assert shim.read() == {"action": "agent-disconnected"}
     assert shim.close() == 0
+
+
+def test_shim_start_agent_on_request(tmp_path):
+    """The extension's "Start Seedkeeper Agent" button: the shim starts the agent, even with autostart off.
+    The agent started here is a real one, with a mock card (SEEDKEEPER_AGENT_ARGS)."""
+    no_autostart_config(tmp_path)
+    mock = tmp_path / "mock-card.json"
+    address = str(tmp_path / "run" / "seedkeeper-agent" / "agent.sock")
+    args = f"--no-gui --mock-card {mock} --auto-approve-for-tests"
+    shim = ShimProcess(address, tmp_path, env={"SEEDKEEPER_AGENT_ARGS": args})
+    try:
+        assert shim.read() == {"action": "agent-disconnected"}
+        assert shim.send({"action": "start-agent"}) == {"action": "start-agent", "success": "true"}
+        assert shim.read(timeout=20) == {"action": "agent-connected"}
+        ext = FakeExtension(shim.send)
+        ext.change_public_keys()
+        assert "hash" in ext.request("get-databasehash")
+        # Once connected, start-agent is answered by the shim without starting another agent
+        assert shim.send({"action": "start-agent"}) == {"action": "start-agent", "success": "true"}
+    finally:
+        assert shim.close() == 0
+        subprocess.run(["pkill", "-f", str(mock)], check=False)
+
+
+def test_second_start_asks_for_settings(running_server):
+    from seedkeeper_agent.server import ask_running_agent_to_show_settings
+    server, address = running_server
+    shown = threading.Event()
+    server.on_show_settings = shown.set
+    assert ask_running_agent_to_show_settings(address)
+    assert shown.wait(5)
+    assert not ask_running_agent_to_show_settings(address + ".missing")

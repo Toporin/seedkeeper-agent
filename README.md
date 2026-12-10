@@ -21,6 +21,44 @@ browser extension ──native messaging──▶ shim ──local socket──�
   Credit cards). `get-identities` and `get-identity` do the same for identities (see Identities). Passkeys, groups, TOTP and Auto-Type are
   not supported.
 
+## Install (packages)
+
+Download the package for your system from the releases page, and install it once. Then install the
+**Seedkeeper-Browser** extension, click its icon, **Connect**, and accept in the agent's window.
+
+| System | Package | What it installs |
+| --- | --- | --- |
+| Windows | `Seedkeeper-Agent-<version>-windows-x64-setup.exe` (signed) | per user, no administrator rights: `%LOCALAPPDATA%\Programs\Seedkeeper Agent`, browser registry keys, start at login, Start menu entry |
+| macOS | `Seedkeeper-Agent-<version>-macos-<arm64\|x86_64>.dmg` (signed, notarized) | drag the app to Applications and open it once: it registers itself with the browsers and turns on the start at login |
+| Debian, Ubuntu | `seedkeeper-agent_<version>_amd64.deb` | `/opt/seedkeeper-agent`, manifests for all users and browsers, start at login, menu entry, passkeys udev rule; depends on `pcscd` |
+| Fedora, openSUSE | `seedkeeper-agent-<version>.x86_64.rpm` | same as the .deb; depends on `pcsc-lite` and enables `pcscd.socket` |
+| Other Linux | `Seedkeeper-Agent-<version>-x86_64.AppImage` | nothing system-wide: make it executable and run it once, it registers itself for your user. Install `pcscd` yourself; keep the file where it is (run it again after moving it) |
+
+The agent then starts at login, and also when a browser needs it and it is not running. Both can be turned off in the
+tray menu **Settings...** ("Start the agent at login", "Start the agent when a browser needs it"). After **Quit**,
+the agent stays stopped until the next login, a browser restart, a start from the menu or Launchpad, or the
+extension's **Start Seedkeeper Agent** button. Starting it again while it runs opens its Settings window (also the way
+in on desktops without a system tray).
+
+A packaged agent registers itself with the browsers at every start (`register`): it follows a moved AppImage or app,
+and covers browsers installed since. The Linux packages install system-wide manifests instead
+(`/etc/opt/chrome`, `/etc/chromium`, `/etc/opt/edge`, `/usr/lib/mozilla`, `/usr/lib64/mozilla`
+`.../native-messaging-hosts/`) and `/etc/xdg/autostart/seedkeeper-agent.desktop`; turning the start at login off
+writes a `Hidden=true` entry in `~/.config/autostart`.
+
+Uninstall: Windows, from Settings > Apps (asks whether to keep your settings); Linux packages, with the package
+manager; macOS and AppImage, tray **Settings... > Remove from this computer...**, then delete the application. Your
+settings and derived accounts database (see Files) are kept unless you remove them.
+
+The extension IDs allowed to start the agent are built in (`constants.EXTENSION_IDS`: the Chrome Web Store and Edge
+Add-ons IDs, to be filled in when the extension is published, and the Firefox ID). Others, e.g. an unpacked
+extension, are added with `install --chrome-id <id>` and kept in `config.json`.
+
+Building the packages: `package/` (PyInstaller spec, `windows/` Inno Setup, `macos/` app and DMG, `linux/` nfpm and
+AppImage) and `.github/workflows/build.yml`, which signs the Windows and macOS builds on tags. Locally:
+`./package/linux/build.sh` (needs `nfpm` and `appimagetool`), `./package/macos/build.sh`,
+`package\windows\build.ps1` then `iscc /DVersion=<version> package\windows\seedkeeper-agent.iss`.
+
 ## Install for development (Linux, macOS)
 
 Requirements: Python 3.10+, `pcscd` running (Linux), a PC/SC reader.
@@ -40,9 +78,11 @@ native messaging host with the extension ID shown by the browser:
     --firefox-id seedkeeper-browser@satochip.io [--autostart]
 ```
 
-`install` writes a launcher in the config directory and one manifest per browser profile it finds (Chrome, Chromium,
-Brave, Edge, Vivaldi, Firefox; `--all-browsers` writes them all). On Windows it writes registry keys under
-`HKCU\Software\...\NativeMessagingHosts` instead. `uninstall` removes them.
+`install` (or `register`) writes a launcher in the config directory and one manifest per browser profile it finds
+(Chrome, Chromium, Brave, Edge, Vivaldi, Firefox; `--all-browsers` writes them all), allowing the built-in extension
+IDs plus the given ones (kept in `config.json`). On Windows it writes registry keys under
+`HKCU\Software\...\NativeMessagingHosts` instead (Chrome, Chromium, Edge, Brave, Firefox; Vivaldi and Opera read
+Chrome's). `uninstall` removes them, the launcher and the start at login.
 
 ## Run
 
@@ -57,6 +97,14 @@ If the agent is not running when the browser launches the shim, the shim starts 
 agent stops or restarts, it shows the card as locked in the extension, answers requests with "Seedkeeper Agent is
 not running", and reconnects when the agent is back (it never restarts the agent itself at that point, so the agent
 can be kept stopped). It then sends `agent-connected`, and the extension exchanges keys again: no Reload needed.
+
+The shim also has messages of its own, not part of the agent protocol: it sends `agent-disconnected` when the agent
+is not reachable (at launch, or after `database-locked`), and answers `start-agent` from the extension (its **Start
+Seedkeeper Agent** button) by starting the agent even with `shim_autostart_agent` off, then
+`{"action": "start-agent", "success": "true"}` (or an `errorCode`). A browser may start the agent program itself as
+the host (the AppImage is a single program): it then acts as the shim. The shim starts the agent detached: on
+Windows out of the browser's job object, on macOS through LaunchServices (`open -a`). `SEEDKEEPER_AGENT_ARGS` adds
+arguments to the agent it starts (tests: `--no-gui --mock-card ...`).
 `--mock-card [FILE]` stores secrets **in plaintext** (default `<config>/mock-card.json`): development only.
 
 Then in the browser: click the extension icon, **Connect**, accept in the agent window. Inserting the card opens the
@@ -183,6 +231,7 @@ Settings: tray menu **Settings...** (hover a setting for its description; **Save
 | `export_burst_limit` / `export_burst_window_seconds` | 30 / 300 | refuse and alert above this many successful exports |
 | `password_generator_length` | 16 | length of random passwords: proposed in the generator, or made without asking |
 | `shim_autostart_agent` | true | shim starts the agent when it is not running |
+| (start at login) | on in packages | not in `config.json`: the OS entry itself (Run key, LaunchAgent, XDG autostart) |
 | `nostr_sync` | false | also sync the derived passwords file automatically, at unlock and after each change (needs `.[sync]`) |
 | `nostr_relays` | 5 public relays | relays used to sync the derived passwords file |
 | `passkeys` | true | Linux: passkeys of a Seedkeeper Pro through a virtual FIDO device (see above) |

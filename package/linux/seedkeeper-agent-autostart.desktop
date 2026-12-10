@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Seedkeeper Agent
+Comment=Connects the Seedkeeper-Browser extension to your Seedkeeper card
+Exec=/opt/seedkeeper-agent/seedkeeper-agent run
+Icon=seedkeeper-agent
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

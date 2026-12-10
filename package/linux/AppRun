@@ -1,0 +1,5 @@
+#!/bin/sh
+# AppImage entry point: the agent; started by a browser (native messaging arguments), the agent's main() acts as
+# the shim. $APPIMAGE (set by the AppImage runtime) is the path written in the browsers' manifests.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/lib/seedkeeper-agent/seedkeeper-agent" "$@"

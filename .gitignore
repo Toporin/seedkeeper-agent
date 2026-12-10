@@ -5,3 +5,8 @@ build/
 dist/
 .pytest_cache/
 .idea/
+.build-venv/
+# made by package/make_icons.py
+package/icons/seedkeeper-agent-256.png
+package/icons/seedkeeper-agent.icns
+package/icons/seedkeeper-agent.ico

@@ -4,6 +4,17 @@
 NATIVE_HOST_NAME = "com.satochip.seedkeeper_agent"
 APP_DIR_NAME = "seedkeeper-agent"
 
+# Extensions allowed to start the native messaging host, written in the manifests by install.register().
+# The Chrome Web Store and Edge Add-ons IDs are known once the extension is first uploaded; until then only the
+# IDs given to 'install --chrome-id' (kept in config.json) are allowed in Chromium browsers.
+EXTENSION_IDS = {
+    "chromium": [],  # TODO: Chrome Web Store ID, Edge Add-ons ID
+    "firefox": ["seedkeeper-browser@satochip.io"],
+}
+# Shown in the welcome window; the store pages replace these once the extension is published
+EXTENSION_DOWNLOAD_URL = "https://github.com/Toporin/seedkeeper-browser/releases"
+AGENT_DOWNLOAD_URL = "https://github.com/Toporin/Seedkeeper-agent/releases"
+
 # Largest message accepted on the agent socket and from the browser (spec: 1 MB).
 MAX_MESSAGE_SIZE = 1024 * 1024
 

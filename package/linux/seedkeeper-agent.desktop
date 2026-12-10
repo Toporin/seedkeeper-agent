@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Seedkeeper Agent
+Comment=Connects the Seedkeeper-Browser extension to your Seedkeeper card
+Exec=/opt/seedkeeper-agent/seedkeeper-agent
+Icon=seedkeeper-agent
+Categories=Utility;Security;
+Terminal=false

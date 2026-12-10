@@ -2,7 +2,8 @@
 
 Frames are 4-byte little-endian lengths followed by UTF-8 JSON. The first frame
 of a connection is a hello from the shim ({"type": "hello", "origin": ...,
-"browser": ...}); every later frame is a keepassxc-protocol request.
+"browser": ...}); every later frame is a keepassxc-protocol request. A second start of the agent (menu entry,
+Launchpad...) sends {"type": "show-settings"} instead and closes: the running agent opens its Settings window.
 
 Unix: socket in a 0700 directory, mode 0600. Windows: named pipe (default ACL;
 restricting it to the current user is still to do).
@@ -27,6 +28,9 @@ from .session import Session
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 1.0
+
+
+SHOW_SETTINGS = "show-settings"
 
 
 class AlreadyRunning(Exception):
@@ -78,6 +82,11 @@ class Connection(asyncio.Protocol):
                 self.browser = describe_browser(message)
                 logger.info("connection from %s", self.browser)
                 return
+            if message.get("type") == SHOW_SETTINGS:
+                if self.server.on_show_settings is not None:
+                    self.server.on_show_settings()
+                self.transport.close()
+                return
         client_id = message.get("clientID")
         if isinstance(client_id, str):
             self.client_ids.add(client_id)
@@ -108,11 +117,14 @@ class AgentServer:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._server = None
         self._poll_task = None
+        self.on_show_settings = None  # called (from the server thread) when the agent is started again
         session.listeners.append(self._on_session_event)
 
     async def start(self):
         self.loop = asyncio.get_running_loop()
         if sys.platform == "win32":
+            if _pipe_alive(self.address):
+                raise AlreadyRunning(f"an agent is already listening on {self.address}")
             [self._server] = await self.loop.start_serving_pipe(lambda: Connection(self), self.address)
         else:
             path = Path(self.address)
@@ -187,3 +199,29 @@ def _socket_alive(path: Path) -> bool:
         return False
     finally:
         s.close()
+
+
+def _pipe_alive(address: str) -> bool:
+    try:
+        with open(address, "r+b", buffering=0):
+            return True
+    except OSError:
+        return False
+
+
+def ask_running_agent_to_show_settings(address: str) -> bool:
+    """Second start of the agent: asks the running one to open its Settings window."""
+    from .shim import connect  # Unix socket or Windows pipe
+    try:
+        stream = connect(address)
+    except OSError:
+        return False
+    try:
+        payload = encode_json({"type": SHOW_SETTINGS})
+        stream.write(SOCKET_HEADER.pack(len(payload)) + payload)
+        stream.flush()
+        return True
+    except OSError:
+        return False
+    finally:
+        stream.close()

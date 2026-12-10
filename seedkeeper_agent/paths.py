@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import List, Optional
 
 from .constants import APP_DIR_NAME
 
@@ -46,3 +47,49 @@ def ensure_private_dir(path: Path) -> None:
         if st.st_uid != os.getuid():
             raise PermissionError(f"{path} is not owned by the current user")
         os.chmod(path, 0o700)
+
+
+# --- executables (source checkout, frozen build, AppImage, macOS app bundle) ---
+
+def is_frozen() -> bool:
+    """True in a PyInstaller build (Windows installer, macOS app, Linux packages and AppImage)."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def appimage_path() -> Optional[Path]:
+    """The AppImage file the agent runs from: sys.executable is then inside a temporary mount."""
+    path = os.environ.get("APPIMAGE")
+    return Path(path) if path and is_frozen() else None
+
+
+def app_bundle() -> Optional[Path]:
+    """macOS: the .app bundle of a frozen build."""
+    if sys.platform != "darwin" or not is_frozen():
+        return None
+    for parent in Path(sys.executable).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def _sibling(name: str) -> Path:
+    return Path(sys.executable).with_name(name + (".exe" if sys.platform == "win32" else ""))
+
+
+def agent_command() -> List[str]:
+    """Command that runs the agent (shim autostart, login autostart)."""
+    appimage = appimage_path()
+    if appimage:
+        return [str(appimage), "run"]
+    if is_frozen():
+        return [str(_sibling("seedkeeper-agent")), "run"]
+    return [sys.executable, "-m", "seedkeeper_agent", "run"]
+
+
+def frozen_shim() -> Optional[Path]:
+    """Executable the browsers start in a frozen build (None from a source checkout: install writes a launcher).
+    The AppImage is a single program: it acts as the shim when a browser starts it (shim.is_native_messaging_launch)."""
+    appimage = appimage_path()
+    if appimage:
+        return appimage
+    return _sibling("seedkeeper-shim") if is_frozen() else None

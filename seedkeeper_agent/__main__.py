@@ -1,21 +1,27 @@
-"""Command line: run the agent, act as the native messaging shim, or install it."""
+"""Command line: run the agent, act as the native messaging shim, or install it.
+
+Without a command, runs the agent (a packaged agent started from a menu, Launchpad or the AppImage). Started by a
+browser as its native messaging host (the AppImage is a single program), acts as the shim.
+"""
 
 import argparse
 import asyncio
 import logging
 import logging.handlers
+import os
 import sys
 import threading
 
 from . import __version__
 from .config import Config
-from .paths import config_dir, ensure_private_dir, socket_address
+from .paths import app_bundle, appimage_path, config_dir, ensure_private_dir, is_frozen, socket_address
 
 
 def setup_logging(verbose: bool) -> None:
     ensure_private_dir(config_dir())
-    handlers = [logging.StreamHandler(sys.stderr),
-                logging.handlers.RotatingFileHandler(config_dir() / "agent.log", maxBytes=1_000_000, backupCount=2)]
+    handlers = [logging.handlers.RotatingFileHandler(config_dir() / "agent.log", maxBytes=1_000_000, backupCount=2)]
+    if sys.stderr is not None:  # None in a windowed (packaged) build
+        handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if not verbose:
@@ -119,8 +125,16 @@ def cmd_run(args) -> int:
     thread.start()
     started.wait()
     if failure:
+        if isinstance(failure[0], AlreadyRunning):
+            from .server import ask_running_agent_to_show_settings
+            # Started again from a menu or Launchpad: the running agent opens its Settings window
+            if ask_running_agent_to_show_settings(socket_address()):
+                return 0
         print(failure[0], file=sys.stderr)
         return 2
+    server.on_show_settings = ui.request_settings
+    ui.removable = appimage_path() is not None or app_bundle() is not None
+    first_run = packaged_start(config)
     bridge = start_passkeys(card, ui, config)
 
     def background(fn):
@@ -135,6 +149,9 @@ def cmd_run(args) -> int:
     ui.on_about = lambda: background(lambda: ui.show_about(session.applet_version()))
     ui.on_quit = app.quit
     ui.setup_tray()
+    if first_run:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: ui.show_welcome(pcsc_error()))
     try:
         return app.exec()
     finally:
@@ -145,19 +162,69 @@ def cmd_run(args) -> int:
         thread.join(timeout=5)
 
 
+def packaged_start(config: Config) -> bool:
+    """A packaged agent registers itself with the browsers at every start (follows a moved AppImage or app, covers
+    browsers installed since), and turns on the start at login once. Returns True on its first start."""
+    if not is_frozen():
+        return False
+    from .install import autostart_enabled, register, set_autostart
+    log = logging.getLogger(__name__)
+    try:
+        register(config.extension_ids)
+    except OSError as exc:
+        log.error("cannot register with the browsers: %s", exc)
+    if config.first_run_done:
+        return False
+    try:
+        if not autostart_enabled():
+            set_autostart(True)
+    except OSError as exc:
+        log.error("cannot turn on the start at login: %s", exc)
+    config.first_run_done = True
+    config.save()
+    return True
+
+
+def pcsc_error() -> str:
+    """Why the smartcard service cannot be used, or '' (shown in the welcome window)."""
+    try:
+        from smartcard.System import readers
+        readers()
+        return ""
+    except Exception as exc:  # no pcscd on Linux: EstablishContextException
+        if sys.platform.startswith("linux"):
+            return ("Install it, then restart the agent: 'sudo apt install pcscd' (Debian, Ubuntu), or "
+                    "'sudo dnf install pcsc-lite && sudo systemctl enable --now pcscd.socket' (Fedora). "
+                    f"({exc})")
+        return str(exc)
+
+
 def cmd_install(args) -> int:
-    from .install import install, set_autostart
-    if not args.chrome_id and not args.firefox_id:
-        print("Give at least one --chrome-id or --firefox-id", file=sys.stderr)
-        return 2
-    done = install(args.chrome_id, args.firefox_id, args.all_browsers)
+    from .install import register, set_autostart
+    config = Config()
+    for kind, ids in (("chromium", args.chrome_id), ("firefox", args.firefox_id)):
+        config.extension_ids[kind] = list(dict.fromkeys(config.extension_ids[kind] + ids))
+    if args.chrome_id or args.firefox_id:
+        config.save()  # kept for the registrations a packaged agent makes at each start
+    done = register(config.extension_ids, args.all_browsers)
     for browser, location in done.items():
         print(f"{browser}: {location}")
     if not done:
-        print("No browser profile found; use --all-browsers to write the manifests anyway.")
+        print("No browser registered: no browser profile found (--all-browsers writes the manifests anyway), or no "
+              "extension ID known for it (--chrome-id).")
     if args.autostart:
         for path in set_autostart(True):
             print(f"Autostart: {path}")
+    return 0
+
+
+def cmd_print_manifest(args) -> int:
+    """Linux packages: the system-wide manifests, made at build time."""
+    from pathlib import Path
+    from .install import chromium_manifest, extension_ids, firefox_manifest
+    import json
+    make = chromium_manifest if args.browser == "chromium" else firefox_manifest
+    print(json.dumps(make(Path(args.path), extension_ids()[args.browser]), indent=2))
     return 0
 
 
@@ -179,6 +246,18 @@ def cmd_shim(args) -> int:
 
 
 def main(argv=None) -> int:
+    argv = [a for a in (sys.argv[1:] if argv is None else argv) if not a.startswith("-psn_")]  # old macOS Finder
+    if sys.stdout is None or sys.stderr is None:  # windowed (packaged) build: argparse and print need streams
+        devnull = open(os.devnull, "w")
+        sys.stdout = sys.stdout or devnull
+        sys.stderr = sys.stderr or devnull
+    from .shim import is_native_messaging_launch
+    if is_native_messaging_launch(argv):
+        from .shim import main as shim_main
+        return shim_main(argv)
+    if not argv:
+        argv = ["run"]
+
     parser = argparse.ArgumentParser(prog="seedkeeper-agent", description="Seedkeeper Agent " + __version__)
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -195,12 +274,20 @@ def main(argv=None) -> int:
     run.add_argument("-v", "--verbose", action="store_true")
     run.set_defaults(func=cmd_run)
 
-    inst = sub.add_parser("install", help="register the native messaging host with browsers")
-    inst.add_argument("--chrome-id", action="append", default=[], help="Chromium-family extension ID (repeatable)")
-    inst.add_argument("--firefox-id", action="append", default=[], help="Firefox extension ID (repeatable)")
-    inst.add_argument("--all-browsers", action="store_true", help="write manifests even for browsers not found")
-    inst.add_argument("--autostart", action="store_true", help="also start the agent at login")
-    inst.set_defaults(func=cmd_install)
+    for name in ("install", "register"):
+        inst = sub.add_parser(name, help="register the native messaging host with browsers (built-in extension IDs, "
+                                         "plus the given ones, kept in config.json)")
+        inst.add_argument("--chrome-id", action="append", default=[],
+                          help="Chromium-family extension ID, e.g. of an unpacked extension (repeatable)")
+        inst.add_argument("--firefox-id", action="append", default=[], help="Firefox extension ID (repeatable)")
+        inst.add_argument("--all-browsers", action="store_true", help="write manifests even for browsers not found")
+        inst.add_argument("--autostart", action="store_true", help="also start the agent at login")
+        inst.set_defaults(func=cmd_install)
+
+    manifest = sub.add_parser("print-manifest", help="print a native messaging manifest (Linux packages)")
+    manifest.add_argument("browser", choices=("chromium", "firefox"))
+    manifest.add_argument("--path", required=True, help="path of the shim executable")
+    manifest.set_defaults(func=cmd_print_manifest)
 
     uninst = sub.add_parser("uninstall", help="remove native messaging manifests and autostart entry")
     uninst.set_defaults(func=cmd_uninstall)

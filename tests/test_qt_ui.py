@@ -233,3 +233,60 @@ print(json.dumps({{"hints": hints, "shown": shown, "unchanged": unchanged, "stag
     assert result["idle"] == 7 and result["relays"] == ["wss://one.example", "wss://two.example"]
     assert result["approvals"] == 0 and result["associations"] == 1
     assert result["reset"]
+
+
+def test_settings_dialog_start_at_login_and_registration(tmp_path):
+    path = tmp_path / "config.json"
+    result = run_qt(f"""
+from seedkeeper_agent.config import Config
+from seedkeeper_agent.qt_ui import SettingsDialog
+
+class FakeSystem:
+    def __init__(self):
+        self.autostart, self.calls = True, []
+    def autostart_enabled(self):
+        return self.autostart
+    def set_autostart(self, enabled):
+        self.calls.append(("autostart", enabled))
+        self.autostart = enabled
+        return []
+    def registered(self):
+        return {{"Firefox": "/x"}}
+    def register(self, extra):
+        self.calls.append(("register", extra))
+    def uninstall(self):
+        self.calls.append(("uninstall",))
+        return []
+
+system = FakeSystem()
+config = Config({str(path)!r})
+dialog = SettingsDialog(config, system=system)
+checked = dialog.autostart.isChecked()
+unchanged = not dialog.has_changes()
+text = labels(dialog)
+dialog.autostart.setChecked(False)
+changed = dialog.has_changes()
+dialog.register_again()
+dialog.save()
+
+removed = []
+dialog = SettingsDialog(config, system=system, removable=True, on_removed=lambda: removed.append(True))
+dialog.ask = lambda title, text: True
+dialog.remove_from_computer()
+print(json.dumps({{"checked": checked, "unchanged": unchanged, "changed": changed, "calls": system.calls,
+                   "registered": "Registered for: Firefox" in text, "removed": removed}}))
+""")
+    assert result["checked"] and result["unchanged"] and result["changed"] and result["registered"]
+    assert result["calls"] == [["register", {"chromium": [], "firefox": []}], ["autostart", False], ["uninstall"]]
+    assert result["removed"] == [True]
+
+
+def test_welcome_dialog():
+    result = run_qt("""
+from seedkeeper_agent.qt_ui import WelcomeDialog
+first, second = WelcomeDialog(), WelcomeDialog("Install pcscd")
+plain, warned = first.text.text(), second.text.text()
+print(json.dumps({"plain": "Seedkeeper-Browser" in plain and "not running" not in plain,
+                  "warned": "smartcard service is not running" in warned and "Install pcscd" in warned}))
+""")
+    assert result == {"plain": True, "warned": True}

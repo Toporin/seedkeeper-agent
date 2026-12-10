@@ -1,0 +1,57 @@
+# .deb and .rpm of the Seedkeeper Agent: nfpm package -p deb|rpm -f package/linux/nfpm.yaml -t dist/
+# Run from the repository root by package/linux/build.sh, which sets VERSION and MAINTAINER, and makes
+# build/linux/{chromium,firefox}.json (seedkeeper-agent print-manifest).
+name: seedkeeper-agent
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: ${MAINTAINER}
+vendor: Satochip
+homepage: https://github.com/Toporin/Seedkeeper-agent
+license: GPL-3.0-only
+description: |
+  Seedkeeper Agent connects the Seedkeeper-Browser extension to a Seedkeeper smartcard.
+  It fills website logins, credit cards and identities stored on the card. The PIN is entered in
+  the agent's own window, never in the browser.
+
+overrides:
+  deb:
+    depends: [pcscd, libpcsclite1]
+  rpm:
+    depends: [pcsc-lite, pcsc-lite-libs]
+
+contents:
+  - src: dist/seedkeeper-agent/
+    dst: /opt/seedkeeper-agent/
+    type: tree
+  - src: /opt/seedkeeper-agent/seedkeeper-agent
+    dst: /usr/bin/seedkeeper-agent
+    type: symlink
+  # Native messaging hosts, for all users and browsers installed later (install.SYSTEM_MANIFESTS)
+  - src: build/linux/chromium.json
+    dst: /etc/opt/chrome/native-messaging-hosts/com.satochip.seedkeeper_agent.json
+  - src: build/linux/chromium.json
+    dst: /etc/chromium/native-messaging-hosts/com.satochip.seedkeeper_agent.json
+  - src: build/linux/chromium.json
+    dst: /etc/opt/edge/native-messaging-hosts/com.satochip.seedkeeper_agent.json
+  - src: build/linux/firefox.json
+    dst: /usr/lib/mozilla/native-messaging-hosts/com.satochip.seedkeeper_agent.json
+  - src: build/linux/firefox.json
+    dst: /usr/lib64/mozilla/native-messaging-hosts/com.satochip.seedkeeper_agent.json
+    packager: rpm
+  # Menu entry, start at login (a user turns it off with a Hidden=true entry: install.set_autostart)
+  - src: package/linux/seedkeeper-agent.desktop
+    dst: /usr/share/applications/seedkeeper-agent.desktop
+  - src: package/linux/seedkeeper-agent-autostart.desktop
+    dst: /etc/xdg/autostart/seedkeeper-agent.desktop
+  - src: package/icons/seedkeeper-agent-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/seedkeeper-agent.png
+  # Passkeys of a Seedkeeper Pro: access to /dev/uhid (seedkeeper_agent/passkeys.py)
+  - src: package/linux/70-seedkeeper-uhid.rules
+    dst: /usr/lib/udev/rules.d/70-seedkeeper-uhid.rules
+
+scripts:
+  postinstall: package/linux/postinstall.sh
+  postremove: package/linux/postremove.sh
