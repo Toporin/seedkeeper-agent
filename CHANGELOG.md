@@ -1,0 +1,47 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First version of the Seedkeeper Agent, for the Seedkeeper-Browser extension.
+
+Agent and connection to the browser:
+- Agent that owns the Seedkeeper card, and native messaging shim relaying the extension's encrypted messages to it;
+  the PIN is entered only in the agent's window
+- Protocol based on keepassxc-protocol: logins are listed without passwords, and `get-credential` exports one
+  password when it is filled, after the agent checks the site again
+- The shim stays connected to the browser when the agent stops or restarts, and reconnects when it is back
+- Recover from card resets by other programs; only successful exports count towards the export limits
+
+Passwords:
+- Store logins as Password secrets with login and site in the label (subtype `0x01`), so they are listed without
+  exporting any password
+- `check-password` tells the extension whether a submitted password is already saved, without exporting it;
+  updating an entry with another login saves a new entry instead of renaming it
+- Passwords derived from a master password on the card (spec: `specification-password-derivation.md`), with an
+  encrypted file of derived accounts per master password
+- Sync of the derived accounts through Nostr relays: automatic or from the tray menu, with deletion records and
+  conflict handling; shows the Nostr address of each synced database
+- Password generator: choose a random or derived password; a random password can be shown, regenerated or edited,
+  and its strength is rated from how it was generated
+
+Credit cards and identities:
+- Fill credit cards stored on the card (type `0xC2`), and save a new card submitted in a page
+  (spec: `specification-credit-card-object-format.md`)
+- Fill identities stored on the card (type `0xC3`): names, email, address, phone, birthday...
+  (spec: `specification-identity-object-format.md`)
+
+Passkeys:
+- Linux: passkeys of a Seedkeeper Pro card in browsers, through a virtual USB FIDO device, with a confirmation in the
+  agent for each use
+
+Tray menu:
+- List stored password accounts, with the number of secrets on the card and its free and total memory
+- List derived password accounts
+- About window, with the card's Seedkeeper applet version
+- Settings window: all settings, start at login, removal of browser associations and remembered approvals
+
+Packaging:
+- Windows installer, macOS DMG (Intel and Apple Silicon), Linux .deb, .rpm and AppImage, built by GitHub Actions;
+  Windows and macOS builds are signed on tags
+- The packaged agent registers itself with the installed browsers at every start
+- GPL-3.0 license
