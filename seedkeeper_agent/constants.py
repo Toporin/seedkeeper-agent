@@ -8,7 +8,7 @@ APP_DIR_NAME = "seedkeeper-agent"
 # The Chrome Web Store and Edge Add-ons IDs are known once the extension is first uploaded; until then only the
 # IDs given to 'install --chrome-id' (kept in config.json) are allowed in Chromium browsers.
 EXTENSION_IDS = {
-    "chromium": [],  # TODO: Chrome Web Store ID, Edge Add-ons ID
+    "chromium": ["jlipdgpflfkilfgppjnofigkonfdclcj", "lgipcglbniekndbdmikjegecnblhbihl"],  # Chrome Web Store ID, Edge Add-ons ID
     "firefox": ["seedkeeper-browser@satochip.io"],
 }
 # Shown in the welcome window; the store pages replace these once the extension is published
