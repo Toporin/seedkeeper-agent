@@ -40,7 +40,8 @@ def test_register_detected_browsers_with_given_ids(home):
     assert set(done) == {"Google Chrome", "Firefox"}  # Chromium has no profile directory
     chrome = manifest(Path(done["Google Chrome"]))
     assert chrome["name"] == NATIVE_HOST_NAME and chrome["type"] == "stdio"
-    assert chrome["allowed_origins"] == ["chrome-extension://abcdefghijklmnop/"]
+    # the built-in IDs, then the given ones
+    assert chrome["allowed_origins"] == [f"chrome-extension://{i}/" for i in EXTENSION_IDS["chromium"] + ["abcdefghijklmnop"]]
     assert manifest(Path(done["Firefox"]))["allowed_extensions"] == EXTENSION_IDS["firefox"]
     launcher = Path(chrome["path"])
     assert launcher.exists() and "seedkeeper_agent.shim" in launcher.read_text()

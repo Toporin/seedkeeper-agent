@@ -4,11 +4,16 @@
 NATIVE_HOST_NAME = "com.satochip.seedkeeper_agent"
 APP_DIR_NAME = "seedkeeper-agent"
 
-# Extensions allowed to start the native messaging host, written in the manifests by install.register().
-# The Chrome Web Store and Edge Add-ons IDs are known once the extension is first uploaded; until then only the
-# IDs given to 'install --chrome-id' (kept in config.json) are allowed in Chromium browsers.
+# Extensions allowed to start the native messaging host, written in the manifests by install.register(). Other IDs
+# (e.g. an unpacked extension without the development key) are added with 'install --chrome-id' and kept in config.json.
 EXTENSION_IDS = {
-    "chromium": ["jlipdgpflfkilfgppjnofigkonfdclcj", "lgipcglbniekndbdmikjegecnblhbihl"],  # Chrome Web Store ID, Edge Add-ons ID
+    "chromium": [
+        "jlipdgpflfkilfgppjnofigkonfdclcj",  # Chrome Web Store
+        "lgipcglbniekndbdmikjegecnblhbihl",  # Edge Add-ons
+        # Development ID: from the "key" in seedkeeper-browser's Chromium manifests, so the unpacked extension from
+        # that repository is allowed as is (the store packages have no key)
+        "pgfmlbadpmamehfoapmdpjjlalimbmfb",
+    ],
     "firefox": ["seedkeeper-browser@satochip.io"],
 }
 # Shown in the welcome window; the store pages replace these once the extension is published

@@ -51,8 +51,9 @@ manager; macOS and AppImage, tray **Settings... > Remove from this computer...**
 settings and derived accounts database (see Files) are kept unless you remove them.
 
 The extension IDs allowed to start the agent are built in (`constants.EXTENSION_IDS`: the Chrome Web Store and Edge
-Add-ons IDs, to be filled in when the extension is published, and the Firefox ID). Others, e.g. an unpacked
-extension, are added with `install --chrome-id <id>` and kept in `config.json`.
+Add-ons IDs, the Firefox ID, and the development ID `pgfmlbadpmamehfoapmdpjjlalimbmfb` that the `key` in
+seedkeeper-browser's Chromium manifests gives the unpacked extension). Others, e.g. an unpacked extension without that
+key, are added with `install --chrome-id <id>` and kept in `config.json`.
 
 Building the packages: `package/` (PyInstaller spec, `windows/` Inno Setup, `macos/` app and DMG, `linux/` nfpm and
 AppImage) and `.github/workflows/build.yml`, which signs the Windows and macOS builds on tags. Locally:
@@ -71,12 +72,15 @@ python3 -m venv .venv
 
 Load the extension unpacked from `seedkeeper-browser/keepassxc-browser` (Chromium: `chrome://extensions`, developer
 mode; Firefox: run `npm run debug:firefox` in seedkeeper-browser first, then `about:debugging`). Then register the
-native messaging host with the extension ID shown by the browser:
+native messaging host from this checkout:
 
 ```bash
-.venv/bin/python -m seedkeeper_agent install --chrome-id <id from chrome://extensions> \
-    --firefox-id seedkeeper-browser@satochip.io [--autostart]
+.venv/bin/python -m seedkeeper_agent install [--autostart]
 ```
+
+The unpacked extension already has an allowed ID: its fixed development ID in Chrome and Edge (from the `key` in its
+manifest), and `seedkeeper-browser@satochip.io` in Firefox. Add `--chrome-id <id from chrome://extensions>` only for
+an extension with another ID.
 
 `install` (or `register`) writes a launcher in the config directory and one manifest per browser profile it finds
 (Chrome, Chromium, Brave, Edge, Vivaldi, Firefox; `--all-browsers` writes them all), allowing the built-in extension
