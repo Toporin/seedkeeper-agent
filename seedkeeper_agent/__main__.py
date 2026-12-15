@@ -14,7 +14,8 @@ import threading
 
 from . import __version__
 from .config import Config
-from .paths import app_bundle, appimage_path, config_dir, ensure_private_dir, is_frozen, socket_address
+from .paths import (agent_kind, app_bundle, appimage_path, config_dir, ensure_private_dir, is_frozen,
+                    socket_address)
 
 
 def setup_logging(verbose: bool) -> None:
@@ -51,6 +52,8 @@ def cmd_run(args) -> int:
         print("--derive-for-tests requires --auto-approve-for-tests", file=sys.stderr)
         return 2
     setup_logging(args.verbose)
+    kind, location = agent_kind()
+    logging.getLogger(__name__).info("Seedkeeper Agent %s, %s: %s", __version__, kind, location)
     from .server import AgentServer, AlreadyRunning
     from .session import Session
 

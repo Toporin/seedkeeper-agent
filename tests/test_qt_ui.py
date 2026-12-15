@@ -113,6 +113,7 @@ print(json.dumps({"text": dialog.text.text(), "links": dialog.text.openExternalL
     assert 'href="https://github.com/Toporin/Seedkeeper-agent"' in text
     assert result["links"] is True
     assert "applet" not in text  # no card
+    assert "<br>source checkout: " in text  # which copy of the agent (several may be installed)
     assert "<b>Seedkeeper card applet</b><br>Version 0.2-0.1<br>" in result["card"]
 
 

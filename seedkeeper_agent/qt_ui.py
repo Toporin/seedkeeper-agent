@@ -22,6 +22,7 @@ from .config import APPROVAL_MODES, DEFAULT_SETTINGS, SETTING_HINTS, Config
 from .constants import AGENT_DOWNLOAD_URL, EXTENSION_DOWNLOAD_URL, MAX_FIELD_BYTES
 from .derivation import (DEFAULT_PASSWORD_LENGTH, DEFAULT_TYPE, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
                          describe_length, describe_type, generated_entropy, random_password)
+from .paths import agent_kind
 from .strength import rating
 from .ui import SYNC_INFO, SYNC_TITLE, GeneratorChoice, GeneratorRequest, UserInterface, describe_memory
 
@@ -852,8 +853,10 @@ class AboutDialog(QDialog):
         layout = QVBoxLayout(self)
         card = (f"<b>Seedkeeper card applet</b><br>Version {describe_applet_version(applet_version)}<br><br>"
                 if applet_version else "")
+        kind, location = agent_kind()
         self.text = QLabel(
-            f"<b>Seedkeeper Agent</b><br>Version {_escape(__version__)}<br><br>{card}"
+            f"<b>Seedkeeper Agent</b><br>Version {_escape(__version__)}<br>"
+            f"{_escape(kind)}: {_escape(location)}<br><br>{card}"
             f'Help: <a href="{HELP_URL}">{HELP_URL}</a><br>'
             f'Source code: <a href="{REPOSITORY_URL}">{REPOSITORY_URL}</a><br><br>'
             f"License: {LICENSE}")

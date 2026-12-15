@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .constants import APP_DIR_NAME
 
@@ -70,6 +70,28 @@ def app_bundle() -> Optional[Path]:
         if parent.suffix == ".app":
             return parent
     return None
+
+
+LINUX_PACKAGE_DIR = Path("/opt/seedkeeper-agent")  # .deb and .rpm (package/linux/nfpm.yaml)
+
+
+def agent_kind() -> Tuple[str, str]:
+    """Which copy of the agent this is, and where it is (About window, log), e.g. ("AppImage", "/home/u/x.AppImage").
+    Several copies may be installed, and only one runs at a time (the socket)."""
+    appimage = appimage_path()
+    if appimage:
+        return "AppImage", str(appimage)
+    bundle = app_bundle()
+    if bundle:
+        return "macOS app", str(bundle)
+    if is_frozen():
+        folder = Path(sys.executable).resolve().parent
+        if sys.platform == "win32":
+            return "Windows installation", str(folder)
+        if folder == LINUX_PACKAGE_DIR:
+            return ".deb/.rpm package", str(folder)
+        return "PyInstaller build", str(folder)
+    return "source checkout", f"{Path(__file__).resolve().parent.parent} (Python {sys.executable})"
 
 
 def _sibling(name: str) -> Path:

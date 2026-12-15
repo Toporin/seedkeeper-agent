@@ -145,9 +145,14 @@ def test_commands_of_a_frozen_build(monkeypatch, tmp_path):
     ext = ".exe" if sys.platform == "win32" else ""
     assert paths.agent_command() == [str(tmp_path / f"seedkeeper-agent{ext}"), "run"]
     assert paths.frozen_shim() == tmp_path / f"seedkeeper-shim{ext}"
+    if sys.platform.startswith("linux"):
+        assert paths.agent_kind() == ("PyInstaller build", str(tmp_path))
+        monkeypatch.setattr(paths, "LINUX_PACKAGE_DIR", tmp_path)
+        assert paths.agent_kind() == (".deb/.rpm package", str(tmp_path))
     monkeypatch.setenv("APPIMAGE", "/home/u/Seedkeeper-Agent.AppImage")
     assert paths.agent_command() == ["/home/u/Seedkeeper-Agent.AppImage", "run"]
     assert paths.frozen_shim() == Path("/home/u/Seedkeeper-Agent.AppImage")
+    assert paths.agent_kind() == ("AppImage", "/home/u/Seedkeeper-Agent.AppImage")
 
 
 def test_commands_from_a_source_checkout(monkeypatch):
@@ -155,6 +160,9 @@ def test_commands_from_a_source_checkout(monkeypatch):
     monkeypatch.setenv("APPIMAGE", "/ignored.AppImage")  # only a frozen build is an AppImage
     assert paths.agent_command() == [sys.executable, "-m", "seedkeeper_agent", "run"]
     assert paths.frozen_shim() is None and paths.app_bundle() is None
+    kind, location = paths.agent_kind()
+    assert kind == "source checkout"
+    assert location == f"{Path(paths.__file__).resolve().parent.parent} (Python {sys.executable})"
 
 
 def test_print_manifest(capsys):

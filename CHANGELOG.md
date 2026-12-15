@@ -39,7 +39,8 @@ Tray menu:
   from the secret headers
 - List stored password accounts, with the number of secrets on the card and its free and total memory
 - List derived password accounts
-- About window, with the card's Seedkeeper applet version
+- About window, with the card's Seedkeeper applet version, and which copy of the agent runs (.deb/.rpm package,
+  AppImage, macOS app, Windows installation or source checkout, and its location); also logged at start
 - Settings window: all settings, start at login, removal of browser associations and remembered approvals
 
 Packaging:
