@@ -48,6 +48,10 @@ python3 -m venv .venv
 - Packaging: `package/` (PyInstaller spec `seedkeeper_agent.spec`, entry points `entry_agent.py`/`entry_shim.py`,
   per-OS build scripts) and `.github/workflows/build.yml` (builds on `main` pushes and tags; signs on tags/manual runs).
   Locally: `./package/linux/build.sh` (needs `nfpm`, `appimagetool`), `./package/macos/build.sh`, `package\windows\build.ps1`.
+- Each build script runs `seedkeeper-agent self-test` on the bundled program: it loads every optional part (Nostr sync
+  through coincurve's native library, Qt, pyscard, BIP39 and Public Suffix List data) and fails the build if one is
+  missing. Modules imported inside functions or lazily may need `hiddenimports`/`binaries` in the spec; add a check to
+  `_self_test_checks()` in `__main__.py` for any new optional dependency.
 
 ## Architecture
 

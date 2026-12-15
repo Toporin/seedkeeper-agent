@@ -53,4 +53,7 @@ Packaging:
   on uninstalling each package and what it leaves behind
 - Built-in extension IDs: Chrome Web Store, Edge Add-ons, Firefox, and the development ID of the unpacked
   Seedkeeper-Browser extension (fixed by the key in its Chromium manifests), so it needs no `install --chrome-id`
+- Fix "Sync login databases" in the packaged agents: coincurve's own cffi module was missing from the bundle. A new
+  `seedkeeper-agent self-test` command, run by every build script, checks that Nostr sync, Qt, PC/SC, BIP39 and the
+  Public Suffix List load in the bundled program; when sync is unavailable, the error now gives the cause
 - GPL-3.0 license

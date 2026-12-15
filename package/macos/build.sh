@@ -22,6 +22,7 @@ VERSION=$(python -c "import seedkeeper_agent; print(seedkeeper_agent.__version__
 ARCH=$(uname -m)
 DMG="dist/Seedkeeper-Agent-$VERSION-macos-$ARCH.dmg"
 "$APP/Contents/MacOS/seedkeeper-agent" print-manifest firefox --path /x >/dev/null  # smoke test
+"$APP/Contents/MacOS/seedkeeper-agent" self-test  # optional parts bundled (Nostr sync, Qt, card, data files)
 
 notarize() {
     xcrun notarytool submit "$1" --key notary_key.p8 --key-id "$MACOS_NOTARY_KEY_ID" \

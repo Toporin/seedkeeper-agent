@@ -17,6 +17,7 @@ python -m PyInstaller --noconfirm package/seedkeeper_agent.spec
 export VERSION=$(python -c "import seedkeeper_agent; print(seedkeeper_agent.__version__)")
 export MAINTAINER="${MAINTAINER:-Satochip <support@satochip.io>}"
 AGENT=dist/seedkeeper-agent/seedkeeper-agent
+"$AGENT" self-test  # optional parts bundled (Nostr sync, Qt, card, data files)
 
 # System-wide manifests of the packages: they start the shim installed in /opt
 mkdir -p build/linux

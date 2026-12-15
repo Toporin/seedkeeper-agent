@@ -52,13 +52,20 @@ MAX_ADDRESS_RELAYS = 3  # relay hints in an naddr or nevent
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141  # secp256k1 order
 
 
-def available() -> bool:
+def unavailable_reason() -> str:
+    """Why sync cannot run here ("" if it can): the ImportError of coincurve or websockets, e.g. a module or native
+    library missing from a packaged build."""
     try:
-        import coincurve  # noqa: F401
-        import websockets  # noqa: F401
-        return True
-    except ImportError:
-        return False
+        import coincurve  # noqa: F401  (loads its native secp256k1 module through cffi)
+        import websockets
+        websockets.connect  # noqa: B018  (lazy: imports websockets.asyncio.client)
+        return ""
+    except ImportError as exc:
+        return str(exc) or type(exc).__name__
+
+
+def available() -> bool:
+    return not unavailable_reason()
 
 
 # ------------------------------------------------------------------ keys

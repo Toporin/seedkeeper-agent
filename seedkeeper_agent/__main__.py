@@ -233,6 +233,58 @@ def cmd_print_manifest(args) -> int:
     return 0
 
 
+def _self_test_checks():
+    """(name, check) pairs: each check raises if that part of the agent cannot be loaded."""
+    def sync():
+        from . import nostr_sync
+        reason = nostr_sync.unavailable_reason()
+        if reason:
+            raise ImportError(reason)
+        sk = nostr_sync.slot_key(b"\x01" * 32)
+        event = nostr_sync.sign_event(sk, "self-test", created_at=0)  # coincurve's native secp256k1 (Schnorr)
+        if not nostr_sync.verify_event(event, nostr_sync.public_key_hex(sk)):
+            raise RuntimeError("Schnorr signature does not verify")
+
+    def gui():
+        from PySide6 import QtGui, QtWidgets  # noqa: F401
+
+    def card():
+        from smartcard import scard  # noqa: F401  (pyscard's native PC/SC module)
+        import pysatochip  # noqa: F401
+
+    def words():
+        from mnemonic import Mnemonic
+        if len(Mnemonic("english").wordlist) != 2048:
+            raise RuntimeError("BIP39 word list incomplete")
+
+    def suffixes():
+        from . import matching  # falls back to a minimal list if publicsuffixlist or its data is missing
+        suffix = matching._PSL.publicsuffix("www.example.co.uk")
+        if suffix != "co.uk":
+            raise RuntimeError(f"public suffix of www.example.co.uk is {suffix!r}, not 'co.uk'")
+
+    return [("Nostr sync (coincurve, websockets)", sync), ("Qt windows (PySide6)", gui), ("Card (pyscard)", card),
+            ("Derived passwords (BIP39 word list)", words), ("Site matching (Public Suffix List)", suffixes)]
+
+
+def cmd_self_test(args) -> int:
+    """Packaging check (build scripts): every optional part is bundled and loads. Exit status 1 if one fails."""
+    failed, lines = 0, []
+    for name, check in _self_test_checks():
+        try:
+            check()
+            lines.append(f"ok      {name}")
+        except Exception as exc:  # any failure: an ImportError, a missing native library or data file...
+            failed += 1
+            lines.append(f"FAILED  {name}: {type(exc).__name__}: {exc}")
+    report = "\n".join(lines) + "\n"
+    print(report, end="")
+    if args.report:  # Windows: the agent has no console, its output is lost
+        with open(args.report, "w", encoding="utf-8") as f:
+            f.write(report)
+    return 1 if failed else 0
+
+
 def cmd_uninstall(args) -> int:
     from .install import uninstall
     for path in uninstall():
@@ -293,6 +345,11 @@ def main(argv=None) -> int:
     manifest.add_argument("browser", choices=("chromium", "firefox"))
     manifest.add_argument("--path", required=True, help="path of the shim executable")
     manifest.set_defaults(func=cmd_print_manifest)
+
+    selftest = sub.add_parser("self-test", help="check that the optional parts load (Nostr sync, Qt, card, data "
+                                                 "files): run on a packaged build")
+    selftest.add_argument("--report", metavar="FILE", help="also write the result to FILE")
+    selftest.set_defaults(func=cmd_self_test)
 
     uninst = sub.add_parser("uninstall", help="remove native messaging manifests and autostart entry")
     uninst.set_defaults(func=cmd_uninstall)

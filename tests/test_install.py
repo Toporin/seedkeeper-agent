@@ -171,3 +171,21 @@ def test_print_manifest(capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["path"] == "/opt/seedkeeper-agent/seedkeeper-shim"
     assert data["allowed_extensions"] == EXTENSION_IDS["firefox"]
+
+
+def test_self_test(capsys, tmp_path, monkeypatch):
+    for module in ("PySide6.QtWidgets", "coincurve", "websockets", "smartcard"):  # every part present (.[gui,sync])
+        pytest.importorskip(module)
+    from seedkeeper_agent import __main__ as cli
+    report = tmp_path / "self-test.txt"
+    assert cli.main(["self-test", "--report", str(report)]) == 0
+    out = capsys.readouterr().out
+    assert out == report.read_text() and out.count("ok      ") == len(cli._self_test_checks())
+
+    def broken():
+        raise ImportError("No module named 'coincurve._libsecp256k1'")
+    checks = cli._self_test_checks()
+    monkeypatch.setattr(cli, "_self_test_checks", lambda: [checks[0][:1] + (broken,)] + checks[1:])
+    assert cli.main(["self-test"]) == 1
+    assert "FAILED  Nostr sync (coincurve, websockets): ImportError: No module named 'coincurve._libsecp256k1'" \
+        in capsys.readouterr().out

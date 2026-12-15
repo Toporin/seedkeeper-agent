@@ -34,6 +34,7 @@ from .constants import (EXPORT_ALLOWED, MAX_LABEL_BYTES, SECRET_TYPE_CREDIT_CARD
 from .credit_card import CREDIT_CARD_SUBTYPE, CreditCardData, CreditCardFormatError, CreditCardLabel
 from .derived_index import DEDICATED_LABEL, MASTER_PASSWORD_SIZE, DerivedIndex, MasterPassword, entry_id
 from .derived_store import Conflict, DerivedEntry, StoreError
+from .paths import is_frozen
 from .secret_format import (SUBTYPE_LABEL_WITH_META, LabelMeta, SecretFormatError, decode_password, encode_label,
                             encode_password)
 from .ui import (DerivedAccounts, GeneratorRequest, StoredAccount, StoredCreditCard, StoredIdentity, SyncReport,
@@ -719,7 +720,8 @@ class Session:
         if not self.config.settings["nostr_sync"]:
             return False
         if not nostr_sync.available():
-            logger.warning("nostr_sync is on but coincurve or websockets is not installed")
+            logger.warning("nostr_sync is on but coincurve or websockets cannot be loaded: %s",
+                           nostr_sync.unavailable_reason())
             return False
         return True
 
@@ -834,8 +836,14 @@ class Session:
 
     def _sync_now(self, progress: Callable[[str], None]) -> SyncReport:
         if not nostr_sync.available():
-            raise AgentError(ErrorCode.UNKNOWN_ERROR, "Synchronization needs the optional packages coincurve and "
-                                                      "websockets: pip install 'seedkeeper-agent[sync]'.")
+            reason = nostr_sync.unavailable_reason()
+            logger.warning("sync unavailable: %s", reason)
+            if is_frozen():  # a packaged agent: the build is missing a module, nothing for the user to install
+                message = "Synchronization is not available in this build of the agent"
+            else:
+                message = ("Synchronization needs the optional packages coincurve and websockets: "
+                           "pip install 'seedkeeper-agent[sync]'")
+            raise AgentError(ErrorCode.UNKNOWN_ERROR, f"{message}{f' ({reason})' if reason else ''}.")
         if self.state == STATE_NO_CARD:
             raise AgentError(ErrorCode.DATABASE_NOT_OPENED, "No Seedkeeper card found. Insert your card in the "
                                                             "reader, unlock it, then click Sync again.")

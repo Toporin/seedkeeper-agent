@@ -387,8 +387,17 @@ def test_sync_now_needs_card_packages_and_master_password(unlocked, card, ui, mo
     assert "no master password on the card" in ui.sync_reports[-1].error
 
     monkeypatch.setattr(nostr_sync, "available", lambda: False)
+    monkeypatch.setattr(nostr_sync, "unavailable_reason", lambda: "No module named 'coincurve._libsecp256k1'")
     unlocked.show_sync()
-    assert "optional packages" in ui.sync_reports[-1].error
+    error = ui.sync_reports[-1].error
+    assert "optional packages" in error and "pip install" in error  # from source: install the extra
+    assert "(No module named 'coincurve._libsecp256k1')" in error  # the actual cause
+    from seedkeeper_agent import session as session_module
+    monkeypatch.setattr(session_module, "is_frozen", lambda: True)
+    unlocked.show_sync()
+    error = ui.sync_reports[-1].error
+    assert "not available in this build" in error and "pip" not in error  # packaged: nothing to install
+    assert "coincurve._libsecp256k1" in error
     monkeypatch.setattr(nostr_sync, "available", lambda: True)
 
     unlocked.lock("test")

@@ -13,6 +13,13 @@ python -m venv .build-venv
 # Smoke test: the agent runs
 & dist\seedkeeper-agent\seedkeeper-agent.exe print-manifest firefox --path C:\x.exe | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "seedkeeper-agent.exe does not run" }
+# Optional parts bundled (Nostr sync, Qt, card, data files). The agent has no console (windowed): it writes its report
+# to a file, shown here.
+& dist\seedkeeper-agent\seedkeeper-agent.exe self-test --report self-test.txt | Out-Null
+$selfTest = $LASTEXITCODE
+Get-Content self-test.txt -ErrorAction SilentlyContinue
+Remove-Item self-test.txt -ErrorAction SilentlyContinue
+if ($selfTest -ne 0) { throw "seedkeeper-agent.exe self-test failed" }
 $version = (Select-String -Path seedkeeper_agent\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
 if ($env:GITHUB_ENV) { "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
 Write-Host "Built Seedkeeper Agent $version in dist\seedkeeper-agent"
