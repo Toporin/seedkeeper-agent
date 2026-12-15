@@ -56,4 +56,7 @@ Packaging:
 - Fix "Sync login databases" in the packaged agents: coincurve's own cffi module was missing from the bundle. A new
   `seedkeeper-agent self-test` command, run by every build script, checks that Nostr sync, Qt, PC/SC, BIP39 and the
   Public Suffix List load in the bundled program; when sync is unavailable, the error now gives the cause
+- Fix sync in the macOS app, where no relay could be reached ("certificate verify failed"): relays are verified with
+  certifi's CA certificates in addition to the system's. Sync now stops with the cause when no relay can be read,
+  instead of publishing as if the relays had no copy
 - GPL-3.0 license

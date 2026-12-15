@@ -140,7 +140,7 @@ class SyncOutcome:
             parts.append(f"published to {self.published} of {self.relays} relays")
         if self.error:
             parts.append(self.error)
-        return "; ".join(parts) + "."
+        return "; ".join(parts).rstrip(".") + "."
 
 
 def _describe_conflict(conflict: Conflict) -> str:

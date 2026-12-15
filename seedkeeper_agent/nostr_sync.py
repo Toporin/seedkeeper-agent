@@ -297,9 +297,30 @@ def verify_event(ev, pubkey: str) -> bool:
         return False
 
 
+_ssl_context_cache = None
+
+
+def ssl_context():
+    """TLS context for wss:// relays: the system's CA certificates plus certifi's. The macOS
+    app is built with python.org's Python, whose OpenSSL does not read the macOS keychain, so
+    without certifi it has no CA certificate at all and every relay fails verification."""
+    global _ssl_context_cache
+    if _ssl_context_cache is None:
+        import ssl
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(cafile=certifi.where())
+        except (ImportError, OSError) as exc:
+            logger.warning("certifi CA certificates not loaded: %r", exc)
+        _ssl_context_cache = ctx
+    return _ssl_context_cache
+
+
 def _connect(url: str):
     import websockets
-    return websockets.connect(url, open_timeout=TIMEOUT, close_timeout=1, max_size=MAX_EVENT_BYTES)
+    tls = {"ssl": ssl_context()} if url.startswith("wss://") else {}
+    return websockets.connect(url, open_timeout=TIMEOUT, close_timeout=1, max_size=MAX_EVENT_BYTES, **tls)
 
 
 async def _publish(url: str, ev: dict) -> bool:
@@ -317,11 +338,12 @@ async def _publish(url: str, ev: dict) -> bool:
         return False
 
 
-async def _query(url: str, pubkey: str) -> List[dict]:
+async def _query(url: str, pubkey: str) -> Tuple[List[dict], Optional[Exception]]:
+    """Events of the relay, and the error if the relay could not be read to the end."""
     # The key is dedicated to this blob: author and kind are enough, and some relays
     # handle an empty "#d" filter badly. verify_event() checks the d tag.
     flt = {"authors": [pubkey], "kinds": [KIND], "limit": 5}
-    out = []
+    out: List[dict] = []
     try:
         async with _connect(url) as ws:
             await ws.send(json.dumps(["REQ", "sk", flt]))
@@ -331,10 +353,17 @@ async def _query(url: str, pubkey: str) -> List[dict]:
                     out.append(msg[2])
                 elif msg[0] in ("EOSE", "CLOSED"):
                     await ws.send(json.dumps(["CLOSE", "sk"]))
-                    return out
+                    return out, None
     except Exception as exc:
         logger.info("relay %s: query failed: %r", url, exc)
-        return out
+        return out, exc
+
+
+def _describe_error(exc: Exception) -> str:
+    import ssl
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return f"certificate verification failed: {exc.verify_message or exc}"
+    return str(exc) or type(exc).__name__
 
 
 # ------------------------------------------------------------ public API
@@ -354,12 +383,18 @@ async def put_async(secret: bytes, blob: bytes, relays: Iterable[str],
 
 
 async def get_async(secret: bytes, relays: Iterable[str]) -> Optional[Fetched]:
-    """Newest blob that verifies and decrypts, with its event; None if no relay has one."""
+    """Newest blob that verifies and decrypts, with its event; None if no relay has one.
+    Raises ConnectionError if no relay could be read: "no copy" would then be a guess, and
+    publishing on that guess could replace a newer copy."""
     sk = slot_key(secret)
     pk = public_key_hex(sk)
     relays = list(relays)
+    results = await asyncio.gather(*(_query(r, pk) for r in relays))
+    errors = [exc for _, exc in results if exc is not None]
+    if relays and len(errors) == len(relays) and not any(events for events, _ in results):
+        raise ConnectionError(f"no relay could be read ({_describe_error(errors[0])})")
     found = {}  # event id -> (event, relays that returned it)
-    for relay, events in zip(relays, await asyncio.gather(*(_query(r, pk) for r in relays))):
+    for relay, (events, _) in zip(relays, results):
         for ev in events:
             if verify_event(ev, pk):
                 found.setdefault(ev["id"], (ev, []))[1].append(relay)

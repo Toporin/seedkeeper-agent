@@ -171,6 +171,26 @@ def test_put_and_get_through_a_relay(relay):
     assert got == (b"second", 1001, second.event_id, second.pubkey, [relay.url])
 
 
+def test_no_readable_relay_is_an_error_not_an_empty_relay(relay):
+    # an empty but reachable relay means "no copy yet"; unreachable relays mean "unknown",
+    # and publishing on that guess could replace a newer copy
+    assert ns.get(SECRET, [relay.url, "ws://127.0.0.1:1"]) is None
+    with pytest.raises(ConnectionError, match="no relay could be read"):
+        ns.get(SECRET, ["ws://127.0.0.1:1", "ws://127.0.0.1:2"])
+
+
+def test_wss_relays_are_verified_with_ca_certificates(monkeypatch):
+    import ssl
+    ctx = ns.ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert ctx.cert_store_stats()["x509_ca"] > 0  # certifi's, even without system certificates
+    seen = []
+    monkeypatch.setattr(websockets, "connect", lambda url, **kw: seen.append((url, kw.get("ssl"))))
+    ns._connect("wss://relay.example")
+    ns._connect("ws://127.0.0.1:1")
+    assert seen == [("wss://relay.example", ctx), ("ws://127.0.0.1:1", None)]
+
+
 def test_relays_see_neither_header_nor_fingerprint(relay):
     fp = "0a1b2c3d"
     store = derived_store.DerivedStore(fp)

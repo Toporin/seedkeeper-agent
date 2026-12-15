@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 gui = ["PySide6-Essentials>=6.6"]
 test = ["pytest>=8"]
-sync = ["coincurve>=20", "websockets>=12"]  # Nostr sync of the derived passwords file
+sync = ["coincurve>=20", "websockets>=12", "certifi"]  # Nostr sync of the derived passwords file
 
 [project.scripts]
 seedkeeper-agent = "seedkeeper_agent.__main__:main"

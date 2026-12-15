@@ -244,6 +244,9 @@ def _self_test_checks():
         event = nostr_sync.sign_event(sk, "self-test", created_at=0)  # coincurve's native secp256k1 (Schnorr)
         if not nostr_sync.verify_event(event, nostr_sync.public_key_hex(sk)):
             raise RuntimeError("Schnorr signature does not verify")
+        import certifi  # noqa: F401  (CA certificates of the wss:// relays, missing from python.org's macOS Python)
+        if not nostr_sync.ssl_context().cert_store_stats()["x509_ca"]:
+            raise RuntimeError("no CA certificate to verify the relays")
 
     def gui():
         from PySide6 import QtGui, QtWidgets  # noqa: F401
