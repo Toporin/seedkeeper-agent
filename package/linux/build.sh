@@ -1,7 +1,8 @@
 #!/bin/bash
-# Linux build (Ubuntu 22.04: glibc 2.35 baseline): PyInstaller folder, then .deb and .rpm (nfpm) and an AppImage
+# Linux build (Ubuntu 22.04: glibc 2.35 baseline, see GLIBC_MIN below): PyInstaller folder, then .deb and .rpm (nfpm) and an AppImage
 # (appimagetool, static runtime: no libfuse2 needed), and SHA256SUMS.
-# Needs: python3-venv, libpcsclite-dev, swig, libxcb-cursor0 (bundled for Qt's xcb plugin), nfpm, appimagetool.
+# Needs: python3-venv, libpcsclite-dev, swig, libxcb-cursor0 (bundled for Qt's xcb plugin), binutils (objdump), nfpm,
+# appimagetool.
 set -e
 cd "$(dirname "$0")/../.."
 rm -Rf build dist
@@ -25,14 +26,26 @@ if grep -q '"allowed_origins": \[\]' build/linux/chromium.json; then
     echo "WARNING: no Chromium extension ID in constants.EXTENSION_IDS: the packages only work with Firefox"
 fi
 
-nfpm package -p deb -f package/linux/nfpm.yaml -t dist/
-nfpm package -p rpm -f package/linux/nfpm.yaml -t dist/
+# Oldest glibc the packages run on: the newest symbol version needed by the bundled binaries (libpython from the build
+# system, Qt's manylinux wheels...). The .deb and .rpm depend on it, and the AppImage checks it before starting.
+GLIBC_MIN=$(find dist/seedkeeper-agent -type f \( -name '*.so*' -o -perm -u+x \) -exec objdump -T {} + 2>/dev/null \
+    | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+if [ -z "$GLIBC_MIN" ]; then
+    echo "ERROR: cannot find the glibc version needed by dist/seedkeeper-agent (objdump missing?)" >&2
+    exit 1
+fi
+echo "The packages need glibc $GLIBC_MIN or newer"
+
+sed "s/@GLIBC_MIN@/$GLIBC_MIN/g" package/linux/nfpm.yaml > build/linux/nfpm.yaml
+nfpm package -p deb -f build/linux/nfpm.yaml -t dist/
+nfpm package -p rpm -f build/linux/nfpm.yaml -t dist/
 
 # AppImage: the whole folder in usr/lib/seedkeeper-agent, AppRun starts the agent (or acts as the shim)
 APPDIR=build/AppDir
 mkdir -p "$APPDIR/usr/lib"
 cp -a dist/seedkeeper-agent "$APPDIR/usr/lib/seedkeeper-agent"
-cp package/linux/AppRun "$APPDIR/AppRun"
+sed "s/@GLIBC_MIN@/$GLIBC_MIN/g" package/linux/AppRun > "$APPDIR/AppRun"
+chmod 755 "$APPDIR/AppRun"
 cp package/linux/appimage.desktop "$APPDIR/seedkeeper-agent.desktop"
 cp package/icons/seedkeeper-agent-256.png "$APPDIR/seedkeeper-agent.png"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 appimagetool "$APPDIR" "dist/Seedkeeper-Agent-$VERSION-x86_64.AppImage"

@@ -34,6 +34,11 @@ Download the package for your system from the releases page, and install it once
 | Fedora, openSUSE | `seedkeeper-agent-<version>.x86_64.rpm` | same as the .deb; depends on `pcsc-lite` and enables `pcscd.socket` |
 | Other Linux | `Seedkeeper-Agent-<version>-x86_64.AppImage` | nothing system-wide: make it executable and run it once, it registers itself for your user. Install `pcscd` yourself; keep the file where it is (run it again after moving it) |
 
+The Linux packages need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or later (x86_64). On an older
+system, apt and dnf refuse to install the .deb and .rpm (they depend on `libc6 (>= 2.35)` or `glibc >= 2.35`), and the
+AppImage shows a message instead of starting. The version is the newest one the bundled binaries need (the build
+system's Python, Qt): `package/linux/build.sh` reads it from them and writes it in the packages.
+
 The agent then starts at login, and also when a browser needs it and it is not running. Both can be turned off in the
 tray menu **Settings...** ("Start the agent at login", "Start the agent when a browser needs it"). After **Quit**,
 the agent stays stopped until the next login, a browser restart, a start from the menu or Launchpad, or the

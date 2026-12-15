@@ -1,6 +1,6 @@
-# .deb and .rpm of the Seedkeeper Agent: nfpm package -p deb|rpm -f package/linux/nfpm.yaml -t dist/
-# Run from the repository root by package/linux/build.sh, which sets VERSION and MAINTAINER, and makes
-# build/linux/{chromium,firefox}.json (seedkeeper-agent print-manifest).
+# .deb and .rpm of the Seedkeeper Agent. Used by package/linux/build.sh, from the repository root: it sets VERSION and
+# MAINTAINER, makes build/linux/{chromium,firefox}.json (seedkeeper-agent print-manifest), and writes this file to
+# build/linux/nfpm.yaml with @GLIBC_MIN@ replaced by the newest glibc version the bundled binaries need.
 name: seedkeeper-agent
 arch: amd64
 platform: linux
@@ -16,11 +16,12 @@ description: |
   It fills website logins, credit cards and identities stored on the card. The PIN is entered in
   the agent's own window, never in the browser.
 
+# glibc: so that apt or dnf refuse to install the package on an older system (it would not start there)
 overrides:
   deb:
-    depends: [pcscd, libpcsclite1]
+    depends: [pcscd, libpcsclite1, "libc6 (>= @GLIBC_MIN@)"]
   rpm:
-    depends: [pcsc-lite, pcsc-lite-libs]
+    depends: [pcsc-lite, pcsc-lite-libs, "glibc >= @GLIBC_MIN@"]
 
 contents:
   - src: dist/seedkeeper-agent/

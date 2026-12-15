@@ -47,6 +47,8 @@ Packaging:
 - Windows installer, macOS DMG (Intel and Apple Silicon), Linux .deb, .rpm and AppImage, built by GitHub Actions;
   Windows and macOS builds are signed on tags
 - The packaged agent registers itself with the installed browsers at every start
+- Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36): the .deb and .rpm depend on it, and
+  the AppImage says so instead of failing to start
 - Uninstall: the .deb and .rpm stop the running agents when the package is removed (not on upgrade); README section
   on uninstalling each package and what it leaves behind
 - Built-in extension IDs: Chrome Web Store, Edge Add-ons, Firefox, and the development ID of the unpacked

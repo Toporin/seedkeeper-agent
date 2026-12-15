@@ -2,4 +2,25 @@
 # AppImage entry point: the agent; started by a browser (native messaging arguments), the agent's main() acts as
 # the shim. $APPIMAGE (set by the AppImage runtime) is the path written in the browsers' manifests.
 HERE="$(dirname "$(readlink -f "$0")")"
+
+# The bundled Python and Qt need glibc @GLIBC_MIN@ or newer (set by package/linux/build.sh). On an older system they
+# fail with "GLIBC_x.y not found": say it plainly instead. Skipped where glibc's version is unknown (e.g. musl).
+NEEDED="@GLIBC_MIN@"
+HOST="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+if [ -n "$HOST" ] && [ "$(printf '%s\n%s\n' "$NEEDED" "$HOST" | sort -V | head -n 1)" != "$NEEDED" ]; then
+    MESSAGE="Seedkeeper Agent needs glibc $NEEDED or newer, and this system has glibc $HOST. Please use a more recent Linux distribution."
+    echo "$MESSAGE" >&2
+    case "$1" in
+        chrome-extension://*|*.json) ;;  # started by a browser as its native messaging host: no window
+        *)
+            if command -v zenity >/dev/null 2>&1; then
+                zenity --error --title="Seedkeeper Agent" --text="$MESSAGE" 2>/dev/null
+            elif command -v kdialog >/dev/null 2>&1; then
+                kdialog --title "Seedkeeper Agent" --error "$MESSAGE" 2>/dev/null
+            fi
+            ;;
+    esac
+    exit 1
+fi
+
 exec "$HERE/usr/lib/seedkeeper-agent/seedkeeper-agent" "$@"
