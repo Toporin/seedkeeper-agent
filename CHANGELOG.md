@@ -47,4 +47,6 @@ Packaging:
 - Windows installer, macOS DMG (Intel and Apple Silicon), Linux .deb, .rpm and AppImage, built by GitHub Actions;
   Windows and macOS builds are signed on tags
 - The packaged agent registers itself with the installed browsers at every start
+- Built-in extension IDs: Chrome Web Store, Edge Add-ons, Firefox, and the development ID of the unpacked
+  Seedkeeper-Browser extension (fixed by the key in its Chromium manifests), so it needs no `install --chrome-id`
 - GPL-3.0 license
