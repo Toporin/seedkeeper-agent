@@ -10,6 +10,8 @@ Agent and connection to the browser:
 - Protocol based on keepassxc-protocol: logins are listed without passwords, and `get-credential` exports one
   password when it is filled, after the agent checks the site again
 - The shim stays connected to the browser when the agent stops or restarts, and reconnects when it is back
+- Fix the connection on Windows ("Message encryption failed"): the shim's requests waited behind its pending read of
+  the agent's named pipe, now opened for overlapped I/O; the build's self-test checks this
 - Recover from card resets by other programs; only successful exports count towards the export limits
 
 Passwords:

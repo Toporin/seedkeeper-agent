@@ -224,3 +224,34 @@ def test_second_start_asks_for_settings(running_server):
     assert ask_running_agent_to_show_settings(address)
     assert shown.wait(5)
     assert not ask_running_agent_to_show_settings(address + ".missing")
+
+
+def test_self_test_detects_a_connection_that_serialises_reads_and_writes(monkeypatch):
+    """Windows serialises I/O on a synchronous pipe handle: a write waits for the pending read.
+    The self-test (run by the build scripts) must catch a shim connection that behaves so."""
+    from seedkeeper_agent import __main__ as main, shim
+
+    real_connect = shim.connect
+
+    class Serialised:
+        def __init__(self, address):
+            self.inner, self.lock = real_connect(address), threading.Lock()
+
+        def read(self, n):
+            with self.lock:
+                return self.inner.read(n)
+
+        def write(self, data):
+            with self.lock:
+                self.inner.write(data)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.inner.close()
+
+    main._self_test_ipc()  # the real connection passes
+    monkeypatch.setattr(shim, "connect", Serialised)
+    with pytest.raises(RuntimeError, match="requests to the agent would stall"):
+        main._self_test_ipc(timeout=1.0)

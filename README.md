@@ -303,8 +303,8 @@ tests/seedkeeper-agent.spec.ts --project=chromium` (Node 20+).
 
 - Not tested against a physical Seedkeeper card; the card path (`PysatochipCard`) is only exercised up to
   PC/SC start-up. The mock card stands in for it in all tests.
-- Windows: named pipe uses the default ACL (should be restricted to the current user), shim pipe I/O and
-  registry install are untested.
+- Windows: named pipe uses the default ACL (should be restricted to the current user). The shim's pipe I/O
+  (overlapped, so a request is not held up by the pending read) is checked by the build's self-test only.
 - Lock on screen lock; checking the calling process on Windows/macOS; "card busy" hand-over to Satochip-Utils.
   When another program resets the card, the agent reconnects without resetting it again, locks and asks for the
   PIN; it does not release the reader when idle.

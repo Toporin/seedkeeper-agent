@@ -28,40 +28,75 @@ AUTOSTART_MIN_INTERVAL_SECONDS = 30
 
 
 class _SocketStream:
-    """Minimal binary stream over a connected socket or Windows pipe handle."""
+    """Minimal binary stream over a connected Unix socket."""
 
-    def __init__(self, sock=None, handle=None):
+    def __init__(self, sock: socket.socket):
         self.sock = sock
-        self.handle = handle
 
     def read(self, n):
-        return self.sock.recv(n) if self.sock else self.handle.read(n)
+        return self.sock.recv(n)
 
     def write(self, data):
-        if self.sock:
-            self.sock.sendall(data)
-        else:
-            self.handle.write(data)
+        self.sock.sendall(data)
 
     def flush(self):
-        if self.handle:
-            self.handle.flush()
+        pass
 
     def close(self):
         try:
-            if self.sock:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            (self.sock or self.handle).close()
+            self.sock.shutdown(socket.SHUT_RDWR)
+            self.sock.close()
         except OSError:
             pass
 
 
-def connect(address: str) -> _SocketStream:
+class _OverlappedPipe:
+    """Client end of the agent's named pipe, opened for overlapped I/O. The shim reads the pipe in
+    one thread and writes it in another; with a synchronous handle (open()), Windows serialises
+    I/O on the handle, so a write waits until the pending read completes, i.e. until the agent
+    happens to send something: requests reach the agent late, and an encrypted request can come
+    before its key exchange (error 7 in the extension, "Message encryption failed")."""
+
+    def __init__(self, address: str):
+        import _winapi
+        self._w = _winapi
+        self.handle = _winapi.CreateFile(address, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, _winapi.NULL,
+                                         _winapi.OPEN_EXISTING, _winapi.FILE_FLAG_OVERLAPPED, _winapi.NULL)
+
+    def read(self, n: int) -> bytes:
+        try:
+            ov, _ = self._w.ReadFile(self.handle, n, overlapped=True)
+            _, err = ov.GetOverlappedResult(True)
+        except (BrokenPipeError, ConnectionResetError):
+            return b""  # the agent closed the pipe
+        if err in (self._w.ERROR_BROKEN_PIPE, self._w.ERROR_OPERATION_ABORTED):
+            return b""  # the agent closed the pipe (reported, not raised, for reads), or close() was called
+        return ov.getbuffer()  # ERROR_MORE_DATA: the rest of the message comes with the next read
+
+    def write(self, data: bytes) -> None:
+        while data:
+            ov, _ = self._w.WriteFile(self.handle, data, overlapped=True)
+            written, _ = ov.GetOverlappedResult(True)
+            if not written:
+                raise BrokenPipeError("nothing written to the agent pipe")
+            data = data[written:]
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        try:
+            self._w.CloseHandle(self.handle)
+        except OSError:
+            pass
+
+
+def connect(address: str):
     if sys.platform == "win32":
-        return _SocketStream(handle=open(address, "r+b", buffering=0))
+        return _OverlappedPipe(address)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(address)
-    return _SocketStream(sock=sock)
+    return _SocketStream(sock)
 
 
 def is_native_messaging_launch(argv) -> bool:
@@ -114,7 +149,7 @@ def start_agent(force: bool = False) -> bool:
         return False
 
 
-def connect_or_start(address: str, autostart: bool) -> _SocketStream:
+def connect_or_start(address: str, autostart: bool):
     try:
         return connect(address)
     except OSError:

@@ -11,6 +11,7 @@ import logging.handlers
 import os
 import sys
 import threading
+import time
 
 from . import __version__
 from .config import Config
@@ -266,8 +267,82 @@ def _self_test_checks():
         if suffix != "co.uk":
             raise RuntimeError(f"public suffix of www.example.co.uk is {suffix!r}, not 'co.uk'")
 
+    def ipc():
+        _self_test_ipc()
+
     return [("Nostr sync (coincurve, websockets)", sync), ("Qt windows (PySide6)", gui), ("Card (pyscard)", card),
-            ("Derived passwords (BIP39 word list)", words), ("Site matching (Public Suffix List)", suffixes)]
+            ("Derived passwords (BIP39 word list)", words), ("Site matching (Public Suffix List)", suffixes),
+            ("Shim to agent connection (socket or named pipe)", ipc)]
+
+
+def _self_test_ipc(timeout: float = 5.0) -> None:
+    """The shim reads the agent connection in one thread while writing it in another. Checks, on an echo
+    server of the agent's kind (Windows named pipe, Unix socket), that a write goes through while a read
+    is pending: with a synchronous Windows pipe handle it waits for the read, and requests stall."""
+    import tempfile
+    from .framing import SOCKET_HEADER, read_frame, write_frame
+    from .shim import connect
+
+    class Echo(asyncio.Protocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def data_received(self, data):
+            self.transport.write(data)
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    tmp = None
+    if sys.platform == "win32":
+        address = rf"\\.\pipe\seedkeeper-agent-self-test-{os.getpid()}"
+    else:
+        tmp = tempfile.TemporaryDirectory()
+        address = os.path.join(tmp.name, "s")
+
+    async def serve():
+        if sys.platform == "win32":
+            await loop.start_serving_pipe(Echo, address)
+        else:
+            await loop.create_unix_server(Echo, address)
+        ready.set()
+
+    threading.Thread(target=lambda: (loop.run_until_complete(serve()), loop.run_forever()), daemon=True).start()
+    stream = None
+    try:
+        if not ready.wait(timeout):
+            raise RuntimeError("test server did not start")
+        stream = connect(address)
+        received = []
+
+        def read():
+            try:
+                received.append(read_frame(stream, SOCKET_HEADER))
+            except OSError:
+                pass  # connection closed at the end of a failed check
+
+        def write():
+            try:
+                write_frame(stream, b"ping", SOCKET_HEADER)
+            except OSError:
+                pass
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        time.sleep(0.3)  # the reader is now blocked on its read
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(timeout)
+        reader.join(timeout)
+        if writer.is_alive():
+            raise RuntimeError("a write waits for the pending read: requests to the agent would stall")
+        if received != [b"ping"]:
+            raise RuntimeError(f"echo not received ({received!r})")
+    finally:
+        if stream is not None:
+            stream.close()
+        loop.call_soon_threadsafe(loop.stop)
+        if tmp is not None:
+            tmp.cleanup()
 
 
 def cmd_self_test(args) -> int:
