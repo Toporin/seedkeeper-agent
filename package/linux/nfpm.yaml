@@ -54,4 +54,5 @@ contents:
 
 scripts:
   postinstall: package/linux/postinstall.sh
+  preremove: package/linux/preremove.sh
   postremove: package/linux/postremove.sh

@@ -46,9 +46,7 @@ and covers browsers installed since. The Linux packages install system-wide mani
 `.../native-messaging-hosts/`) and `/etc/xdg/autostart/seedkeeper-agent.desktop`; turning the start at login off
 writes a `Hidden=true` entry in `~/.config/autostart`.
 
-Uninstall: Windows, from Settings > Apps (asks whether to keep your settings); Linux packages, with the package
-manager; macOS and AppImage, tray **Settings... > Remove from this computer...**, then delete the application. Your
-settings and derived accounts database (see Files) are kept unless you remove them.
+To uninstall, see [Uninstall](#uninstall).
 
 The extension IDs allowed to start the agent are built in (`constants.EXTENSION_IDS`: the Chrome Web Store and Edge
 Add-ons IDs, the Firefox ID, and the development ID `pgfmlbadpmamehfoapmdpjjlalimbmfb` that the `key` in
@@ -87,6 +85,30 @@ an extension with another ID.
 IDs plus the given ones (kept in `config.json`). On Windows it writes registry keys under
 `HKCU\Software\...\NativeMessagingHosts` instead (Chrome, Chromium, Edge, Brave, Firefox; Vivaldi and Opera read
 Chrome's). `uninstall` removes them, the launcher and the start at login.
+
+## Uninstall
+
+The secrets on the card are never affected. Remove the browser extension separately, from the browser.
+
+| Package | How | Left behind (delete it if you want) |
+| --- | --- | --- |
+| Windows | Settings > Apps > Seedkeeper Agent > Uninstall. It stops the agent, removes the browser registry keys, the start at login and the program, then asks whether to delete your settings (default: keep them) | `%APPDATA%\seedkeeper-agent` if kept (always kept by a silent uninstall) |
+| macOS | Tray **Settings... > Remove from this computer...** (browser manifests, LaunchAgent, quits the agent), then move the app to the Trash | `~/Library/Application Support/seedkeeper-agent` |
+| Debian, Ubuntu | `sudo apt remove seedkeeper-agent`. Stops the running agents, removes the program, the system-wide browser manifests, the start at login, the menu entry and the passkeys udev rule (`pcscd` stays installed) | `~/.config/seedkeeper-agent`; `~/.config/autostart/seedkeeper-agent.desktop` if you turned the start at login off; per-user browser manifests if you added IDs with `install --chrome-id` (run `seedkeeper-agent uninstall` before removing the package to remove those) |
+| Fedora, openSUSE | `sudo dnf remove seedkeeper-agent` (`sudo zypper remove seedkeeper-agent`): same as Debian | same as Debian |
+| AppImage | Tray **Settings... > Remove from this computer...** (per-user browser manifests, start at login, quits the agent), then delete the `.AppImage` file | `~/.config/seedkeeper-agent` |
+| Source checkout | `.venv/bin/python -m seedkeeper_agent uninstall` (browser manifests, launcher, start at login), then delete the checkout | `~/.config/seedkeeper-agent` |
+
+On macOS and with the AppImage, use **Remove from this computer...** before deleting the application: otherwise the
+start at login and the browser manifests stay, pointing to a program that no longer exists.
+
+Before deleting the settings folder (see Files):
+
+- The `derived-<fingerprint>.zenc` files are the only list of your derived password accounts (domain, login, counter,
+  type, length), unless you synced them through Nostr (**Sync login databases...**). The card derives the passwords
+  again only from those parameters: sync first, or keep the folder.
+- `config.json` holds the browser associations: after reinstalling without it, each browser must click **Connect**
+  and be accepted again.
 
 ## Run
 
@@ -283,5 +305,6 @@ tests/seedkeeper-agent.spec.ts --project=chromium` (Node 20+).
   PIN; it does not release the reader when idle.
 - Credit cards and identities are created and edited with Satochip-Utils. The agent only saves new credit cards
   submitted in a page; it does not update a renewed card (same first and last digits), nor save identities.
-- Packaging (PyInstaller, MSI, notarised PKG, .deb/.rpm/AppImage) and store extension IDs.
+- Store links: the welcome window links to the extension's GitHub releases (`constants.EXTENSION_DOWNLOAD_URL`) until
+  it is published in the Chrome Web Store, Edge Add-ons and Firefox Add-ons.
 - jCardSim-based tests against the real applet.
